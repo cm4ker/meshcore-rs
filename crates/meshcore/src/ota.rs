@@ -70,8 +70,12 @@ pub const REQ_TYPE_OTA_BEGIN: u8 = 0xF0;
 pub const REQ_TYPE_OTA_DATA: u8 = 0xF1;
 /// `[from u16]` -> `[status][received u16][total u16][n][missing u16 x n]`
 pub const REQ_TYPE_OTA_STATUS: u8 = 0xF2;
-/// verify + boot the new image on trial -> `[status]`
+/// `[flags u8]` (optional: bit0 = allow installing without rollback when staging lacks room for
+/// the rollback plan) -> `[status]`
 pub const REQ_TYPE_OTA_COMMIT: u8 = 0xF3;
+/// Flag in `REQ_TYPE_OTA_COMMIT` confirming installation without rollback after
+/// [`OtaError::NoRollbackSpace`].
+pub const OTA_COMMIT_ALLOW_NO_ROLLBACK: u8 = 1 << 0;
 pub const REQ_TYPE_OTA_ABORT: u8 = 0xF4;
 /// -> `[has_target][capacity u32][version...][0][image_len u32][image_sha256 first 8][board u8]
 /// [role u8][release counter u32][pinned roots u8][pinned owners u8]`: the running image, the base
@@ -103,6 +107,13 @@ pub trait FirmwareTarget {
     /// Select the verified `size`-byte image for the next boot (on trial, where the platform can
     /// roll back).
     fn activate(&mut self, size: u32) -> bool;
+    /// Select the verified image for the next boot. When `allow_no_rollback` is false, a target
+    /// whose rollback plan does not fit beside the update returns [`OtaError::NoRollbackSpace`],
+    /// leaving the staged image intact so the operator can confirm with `allow_no_rollback = true`.
+    fn activate_with(&mut self, size: u32, allow_no_rollback: bool) -> Result<(), OtaError> {
+        let _ = allow_no_rollback;
+        if self.activate(size) { Ok(()) } else { Err(OtaError::FlashError) }
+    }
     /// A target that applies deltas in place, over the running image, which its installer first
     /// moves up by this many bytes: a delta comes into it as a plan (`meshcore_inplace`), and
     /// [`Self::capacity`] is the plan's room. Full images it does not take.
@@ -156,6 +167,8 @@ pub enum OtaError {
     /// An update is committed and the device is about to restart into it: nothing more is taken
     /// until then (the slot holds the verified image).
     Installed = 17,
+    /// The update fits, but its rollback plan does not fit beside it.
+    NoRollbackSpace = 18,
 }
 
 impl From<Refusal> for OtaError {
@@ -446,6 +459,12 @@ impl OtaSession {
 
     /// Verify the received image (inflating it first if compressed) and select it for the next boot.
     pub fn commit(&self, target: &mut dyn FirmwareTarget) -> Result<(), OtaError> {
+        self.commit_with(target, false)
+    }
+
+    /// Like [`Self::commit`], optionally confirming installation without a rollback plan when the
+    /// platform reports [`OtaError::NoRollbackSpace`].
+    pub fn commit_with(&self, target: &mut dyn FirmwareTarget, allow_no_rollback: bool) -> Result<(), OtaError> {
         if !self.is_complete() {
             return Err(OtaError::Incomplete);
         }
@@ -454,7 +473,7 @@ impl OtaSession {
         if let Some(Out::Plan(plan)) = self.stream.as_deref().map(|s| &s.patcher.out) {
             let raw = self.raw_size.unwrap_or(0);
             verify_planned(&*target, raw, self.sha256, plan)?;
-            return if target.activate(raw) { Ok(()) } else { Err(OtaError::FlashError) };
+            return target.activate_with(raw, allow_no_rollback);
         }
         let image_size = match (self.raw_size, self.base_len) {
             // applied as it came: complete, it is in the slot already
@@ -470,10 +489,7 @@ impl OtaSession {
             (None, _) => self.size,
         };
         verify_image(target, image_size, self.sha256)?;
-        if !target.activate(image_size) {
-            return Err(OtaError::FlashError);
-        }
-        Ok(())
+        target.activate_with(image_size, allow_no_rollback)
     }
 }
 
@@ -1075,10 +1091,11 @@ impl OtaEndpoint {
                 (Some(out), OtaOutcome::None)
             }
             REQ_TYPE_OTA_COMMIT => {
+                let allow_no_rollback = payload.get(1).copied().unwrap_or(0) & OTA_COMMIT_ALLOW_NO_ROLLBACK != 0;
                 let res = match (self.session.as_ref(), self.target.as_deref_mut()) {
                     (None, _) => Err(OtaError::NoSession),
                     (_, None) => Err(OtaError::NoTarget),
-                    (Some(s), Some(t)) => s.commit(t),
+                    (Some(s), Some(t)) => s.commit_with(t, allow_no_rollback),
                 };
                 let outcome = match (res, self.session.as_ref(), self.target.as_deref_mut()) {
                     (Ok(()), ..) => {
@@ -1086,6 +1103,11 @@ impl OtaEndpoint {
                         self.release = None;
                         self.committed = true;
                         OtaOutcome::Committed
+                    }
+                    (Err(OtaError::NoRollbackSpace), ..) => {
+                        // Keep the staged session alive so the operator can confirm with
+                        // OTA_COMMIT_ALLOW_NO_ROLLBACK without re-uploading, or ABORT to cancel.
+                        OtaOutcome::CommitFailed("OTA: not enough staging space for the rollback plan".into())
                     }
                     (Err(e), Some(s), Some(t)) => {
                         let staged = s.staged_sha256(t).map(|h| crate::util::to_hex(&h[..8]));
@@ -1410,6 +1432,7 @@ mod tests {
         mem: Vec<u8>,
         erases: usize,
         activated: bool,
+        activation_error: Option<OtaError>,
         /// The running slot (base of delta updates).
         running: Vec<u8>,
         format: ImageFormat,
@@ -1419,7 +1442,10 @@ mod tests {
 
     impl RamTarget {
         fn new(size: usize, fill: u8, running: Vec<u8>) -> Self {
-            Self { mem: vec![fill; size], erases: 0, activated: false, running, format: ImageFormat::Esp(9), shift: None }
+            Self {
+                mem: vec![fill; size], erases: 0, activated: false, activation_error: None,
+                running, format: ImageFormat::Esp(9), shift: None,
+            }
         }
     }
 
@@ -1446,9 +1472,17 @@ mod tests {
             buf.copy_from_slice(&self.mem[offset as usize..offset as usize + buf.len()]);
             true
         }
-        fn activate(&mut self, _size: u32) -> bool {
+        fn activate(&mut self, size: u32) -> bool {
+            self.activate_with(size, false).is_ok()
+        }
+        fn activate_with(&mut self, _size: u32, allow_no_rollback: bool) -> Result<(), OtaError> {
+            if let Some(err) = self.activation_error
+                && !(allow_no_rollback && err == OtaError::NoRollbackSpace)
+            {
+                return Err(err);
+            }
             self.activated = true;
-            true
+            Ok(())
         }
         fn format(&self) -> ImageFormat {
             self.format
@@ -1511,6 +1545,81 @@ mod tests {
         let t = RamTarget::new(1 << 20, 0, Vec::new());
         assert_eq!(OtaSession::begin(&t, 65_535 * 4 + 4, None, 4).err(), Some(OtaError::BadParams));
         assert!(OtaSession::begin(&t, 65_535 * 4, None, 4).is_ok());
+    }
+
+    #[test]
+    #[cfg(feature = "inplace")]
+    fn in_place_commit_reports_no_rollback_space() {
+        let mut app = vec![0x55; 4096];
+        let old = nrf_image(&app);
+        app[256] = 0xAA;
+        let new = nrf_image(&app);
+        let mut running = old.clone();
+        running.resize(16 * 1024, 0xFF);
+        let mut target = RamTarget::new(16 * 1024, 0xFF, running);
+        target.format = ImageFormat::Nrf { chip: NRF_CHIP_NRF52840, load: 0x26000 };
+        target.shift = Some(4096);
+        target.activation_error = Some(OtaError::NoRollbackSpace);
+
+        let (base_len, base_sha) = running_image(&mut target).unwrap();
+        let mut patch = Vec::new();
+        bsdiff::diff(&old, &new, &mut patch).unwrap();
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&patch, 9);
+        let mut session = OtaSession::begin_delta(
+            &mut target, packed.len() as u32, new.len() as u32, Sha256::digest(&new).into(), 152, base_len, base_sha,
+        )
+        .unwrap();
+        send_all(&mut session, &mut target, &packed);
+        assert!(session.is_complete());
+
+        let mut ep = OtaEndpoint { target: Some(Box::new(target)), session: Some(session), ..Default::default() };
+        // Without confirmation (including zero-padded LoRa frames), COMMIT reports NoRollbackSpace
+        // and keeps the staged session alive so the operator can confirm or abort.
+        for req in [&[REQ_TYPE_OTA_COMMIT][..], &[REQ_TYPE_OTA_COMMIT, 0][..]] {
+            let (reply, outcome) = ep.handle(req, "v");
+            assert_eq!(reply.unwrap(), [OtaError::NoRollbackSpace as u8]);
+            assert_eq!(outcome, OtaOutcome::CommitFailed("OTA: not enough staging space for the rollback plan".into()));
+            assert!(ep.busy());
+            assert!(!ep.committed);
+        }
+        // Confirming without rollback installs the already-staged update without re-uploading.
+        let (reply, outcome) = ep.handle(&[REQ_TYPE_OTA_COMMIT, OTA_COMMIT_ALLOW_NO_ROLLBACK], "v");
+        assert_eq!(reply.unwrap(), [0]);
+        assert_eq!(outcome, OtaOutcome::Committed);
+        assert!(!ep.busy());
+        assert!(ep.committed);
+    }
+
+    #[test]
+    #[cfg(feature = "inplace")]
+    fn in_place_commit_abort_after_no_rollback_space_releases_session() {
+        let mut app = vec![0x55; 4096];
+        let old = nrf_image(&app);
+        app[256] = 0xAA;
+        let new = nrf_image(&app);
+        let mut running = old.clone();
+        running.resize(16 * 1024, 0xFF);
+        let mut target = RamTarget::new(16 * 1024, 0xFF, running);
+        target.format = ImageFormat::Nrf { chip: NRF_CHIP_NRF52840, load: 0x26000 };
+        target.shift = Some(4096);
+        target.activation_error = Some(OtaError::NoRollbackSpace);
+
+        let (base_len, base_sha) = running_image(&mut target).unwrap();
+        let mut patch = Vec::new();
+        bsdiff::diff(&old, &new, &mut patch).unwrap();
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&patch, 9);
+        let mut session = OtaSession::begin_delta(
+            &mut target, packed.len() as u32, new.len() as u32, Sha256::digest(&new).into(), 152, base_len, base_sha,
+        )
+        .unwrap();
+        send_all(&mut session, &mut target, &packed);
+
+        let mut ep = OtaEndpoint { target: Some(Box::new(target)), session: Some(session), ..Default::default() };
+        assert_eq!(ep.handle(&[REQ_TYPE_OTA_COMMIT], "v").0.unwrap(), [OtaError::NoRollbackSpace as u8]);
+        assert!(ep.busy());
+        ep.handle(&[REQ_TYPE_OTA_ABORT], "v");
+        assert!(!ep.busy());
+        assert_eq!(ep.handle(&[REQ_TYPE_OTA_COMMIT], "v").0.unwrap(), [OtaError::NoSession as u8]);
     }
 
     #[test]
