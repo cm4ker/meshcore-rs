@@ -55,7 +55,9 @@ ERRORS = {1: "no OTA slot", 2: "image too large", 3: "bad parameters", 4: "no se
           15: "the release is not signed by the owner key the device pins (sign it on the release server)",
           16: "over LoRa or TCP the device takes only signed releases, and it pins no root key "
               "(pin one with `set fw.root`, or update over BLE or USB)",
-          17: "an update is already installed and the device is restarting into it"}
+          17: "an update is already installed and the device is restarting into it",
+          18: "not enough staging space for the rollback plan (try a smaller delta, "
+              "confirm installing without rollback, or install a UF2 over USB)"}
 BOARDS = {1: "heltec-v4", 2: "heltec-v3", 3: "xiao-c6", 4: "t-echo", 5: "promicro", 6: "heltec-paper",
           7: "heltec-t114", 8: "t3s3", 9: "heltec-t096", 10: "heltec-mesh-pocket"}
 ROLES = {1: "repeater", 2: "companion"}
@@ -68,6 +70,16 @@ def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
+def cli_progress():
+    if os.environ.get("OTA_APP_REPORT_PROGRESS") != "1":
+        return None
+
+    def report(done, total):
+        print(f"OTA_PROGRESS {done} {total}", flush=True)
+
+    return report
+
+
 def airtime_ms(length, sf, bw_khz, cr):
     """LoRa time on air (explicit header, CRC on), same formula as the firmware."""
     preamble = 32 if sf <= 8 else 16
@@ -76,6 +88,15 @@ def airtime_ms(length, sf, bw_khz, cr):
     bits = max(8 * length + 16 - 4 * sf + 20, 0)
     n = preamble + 4.25 + math.ceil(bits / div) * cr + 8
     return (1 << sf) / bw_khz * n
+
+
+def is_merged_esp_file(path):
+    return pathlib.Path(path).name.casefold().endswith("-merged.bin")
+
+
+def is_direct_esp_file(path):
+    name = pathlib.Path(path).name.casefold()
+    return name.endswith("-merged.bin") or (name.startswith("heltec_v3_") and name.endswith(".bin"))
 
 
 def load_firmware(path):

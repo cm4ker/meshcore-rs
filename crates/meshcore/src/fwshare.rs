@@ -211,6 +211,7 @@ pub fn refusal(code: u8) -> &'static str {
         c if c == OtaError::FlashError as u8 => "the update slot can't be written",
         c if c == OtaError::TooLarge as u8 => "larger than this device's update slot",
         c if c == OtaError::Installed as u8 => "an update is already waiting for restart",
+        c if c == OtaError::NoRollbackSpace as u8 => "not enough staging space for the rollback plan",
         _ => "refused",
     }
 }

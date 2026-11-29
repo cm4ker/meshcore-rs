@@ -117,6 +117,11 @@ pub struct NodePrefs {
     pub adc_multiplier: f32,
     /// Pick the coding rate per hop from the link SNR (direct packets to known neighbours).
     pub dynamic_cr: bool,
+    /// Ring size of the duplicate-packet table (`set seen.size 160..512`, default 160).
+    pub seen_size: u16,
+    /// Drop relayed flood packets that waited longer than this many seconds in `outbound`
+    /// (`set flood.ttl 0|5..60`, 0 = off by default).
+    pub flood_ttl: u8,
     /// Wi-Fi station (MQTT observer, LAN OTA).
     #[cfg(feature = "net")]
     pub wifi_ssid: String,
@@ -251,6 +256,8 @@ impl Default for NodePrefs {
             gps_interval_mins: GPS_MINUTES_PER_HOUR,
             adc_multiplier: 0.0,
             dynamic_cr: false,
+            seen_size: crate::tables::MAX_PACKET_HASHES as u16,
+            flood_ttl: 0,
             #[cfg(feature = "net")]
             wifi_ssid: String::new(),
             #[cfg(feature = "net")]
@@ -369,7 +376,8 @@ impl NodePrefs {
         self.rx_delay_base = self.rx_delay_base.clamp(0.0, 20.0);
         self.tx_delay_factor = self.tx_delay_factor.clamp(0.0, 2.0);
         self.direct_tx_delay_factor = self.direct_tx_delay_factor.clamp(0.0, 2.0);
-        self.airtime_factor = self.airtime_factor.clamp(0.0, 9.0);
+        // `set dutycycle 1` stores an airtime factor of 99.
+        self.airtime_factor = self.airtime_factor.clamp(0.0, 99.0);
         self.radio.freq_mhz = self.radio.freq_mhz.clamp(150.0, 2500.0);
         self.radio.bw_khz = self.radio.bw_khz.clamp(7.8, 500.0);
         self.radio.sf = self.radio.sf.clamp(5, 12);
@@ -382,6 +390,10 @@ impl NodePrefs {
         self.flood_max = self.flood_max.min(64);
         self.flood_max_unscoped = self.flood_max_unscoped.min(64);
         self.flood_max_advert = self.flood_max_advert.min(64);
+        self.seen_size = self
+            .seen_size
+            .clamp(crate::tables::MAX_PACKET_HASHES as u16, crate::tables::MAX_SEEN_CAPACITY as u16);
+        self.flood_ttl = if (1..5).contains(&self.flood_ttl) { 5 } else { self.flood_ttl.min(60) };
         self.node_name = truncate_str(&self.node_name, NAME_MAX);
         self.password = truncate_str(&self.password, PASSWORD_MAX);
         self.guest_password = truncate_str(&self.guest_password, PASSWORD_MAX);
@@ -434,6 +446,8 @@ impl NodePrefs {
         let _ = writeln!(s, "gps_interval={}", self.gps_interval_mins);
         let _ = writeln!(s, "adc_mult={}", Shortest(self.adc_multiplier));
         let _ = writeln!(s, "dyn_cr={}", b(self.dynamic_cr));
+        let _ = writeln!(s, "seen_size={}", self.seen_size);
+        let _ = writeln!(s, "flood_ttl={}", self.flood_ttl);
         #[cfg(feature = "net")]
         {
             let _ = writeln!(s, "wifi_ssid={}", escape(&self.wifi_ssid));
@@ -526,6 +540,8 @@ impl NodePrefs {
                 }
                 "adc_mult" => p.adc_multiplier = (atof(v) as f32).clamp(0.0, 10.0),
                 "dyn_cr" => p.dynamic_cr = flag(),
+                "seen_size" => p.seen_size = atoi(v).min(u16::MAX as u32) as u16,
+                "flood_ttl" => p.flood_ttl = u8v(),
                 #[cfg(feature = "net")]
                 "wifi_ssid" => p.wifi_ssid = unescape(v),
                 #[cfg(feature = "net")]
@@ -670,6 +686,8 @@ mod tests {
         p.fw_source = alloc::vec![0xCE, 0x5B, 0x93];
         p.gps_enabled = true;
         p.gps_interval_mins = 2880;
+        p.seen_size = 512;
+        p.flood_ttl = 20;
         p.screen_mode = ScreenMode::Manual.code();
         p.led_enabled = false;
         let q = NodePrefs::deserialize(&p.serialize());
