@@ -222,6 +222,11 @@ impl crate::repeater_app::Extras for Extras {
     }
 
     #[cfg(feature = "mesh-repeater-gps")]
+    fn gps_confirmed_position(&self) -> Option<(i32, i32)> {
+        crate::gps::confirmed_position()
+    }
+
+    #[cfg(feature = "mesh-repeater-gps")]
     fn take_gps_time(&mut self) -> Option<u32> {
         crate::gps::take_time()
     }

@@ -119,6 +119,11 @@ pub trait Extras {
         None
     }
 
+    /// Coordinates from the last successful acquisition on a board with periodic GPS.
+    fn gps_confirmed_position(&self) -> Option<(i32, i32)> {
+        None
+    }
+
     /// Every pass of the main loop: the screen and the button (`down`), with the BLE update
     /// window's PIN, name and end while it is open. `true`: the button asks to open the window,
     /// or to close it.
@@ -627,12 +632,14 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
         // again every half hour (upstream `MicroNMEALocationProvider::loop`)
         if extras.has_gps() || extras.gps_periodic() {
             let enabled = mesh.app.prefs.gps_enabled;
+            let periodic = extras.gps_periodic();
             let reading = if enabled { extras.gps() } else { None };
             mesh.app.board.gps = reading;
+            mesh.app.board.gps_confirmed_position =
+                if enabled && periodic { extras.gps_confirmed_position() } else { None };
             if let Some(r) = room.as_mut() {
                 r.app.board.gps = reading;
             }
-            let periodic = extras.gps_periodic();
             let utc = if periodic {
                 extras.take_gps_time().filter(|_| enabled)
             } else if let Some(g) = reading.filter(|g| g.valid) {

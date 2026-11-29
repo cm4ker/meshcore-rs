@@ -7,6 +7,7 @@ use core::cell::Cell;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::Instant;
+use meshcore::gps::GpsReading;
 use meshcore::rtc::DEFAULT_EPOCH;
 use meshcore::util::epoch_to_datetime;
 
@@ -34,6 +35,32 @@ pub struct Fix {
     pub best_snr: u8,
     /// UTC in seconds since 1970, once a sentence has carried the date.
     pub time: Option<u32>,
+}
+
+/// The latest diagnostic sample and the position confirmed by a completed GPS acquisition.
+#[derive(Clone, Copy)]
+pub struct PeriodicFix {
+    latest: Option<GpsReading>,
+    confirmed_position: Option<(i32, i32)>,
+}
+
+impl PeriodicFix {
+    pub const EMPTY: Self = Self { latest: None, confirmed_position: None };
+
+    pub fn record(&mut self, reading: GpsReading) {
+        self.latest = Some(reading);
+        if reading.valid {
+            self.confirmed_position = Some((reading.lat, reading.lon));
+        }
+    }
+
+    pub fn latest(&self) -> Option<GpsReading> {
+        self.latest
+    }
+
+    pub fn confirmed_position(&self) -> Option<(i32, i32)> {
+        self.confirmed_position
+    }
 }
 
 /// One constellation's satellites, from its GSV sentences.
@@ -356,6 +383,28 @@ pub fn latest() -> Option<Fix> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsuccessful_periodic_search_keeps_the_last_confirmed_position() {
+        let mut fixes = PeriodicFix::EMPTY;
+        let searching = GpsReading { lat: 12, lon: 34, in_view: 3, ..Default::default() };
+        fixes.record(searching);
+        assert_eq!(fixes.confirmed_position(), None);
+        assert_eq!(fixes.latest(), Some(searching));
+
+        let first = GpsReading { valid: true, lat: 55_021_000, lon: 73_409_000, ..Default::default() };
+        fixes.record(first);
+        assert_eq!(fixes.confirmed_position(), Some((first.lat, first.lon)));
+
+        // A later acquisition publishes diagnostics but times out without a confirmed reading.
+        fixes.record(searching);
+        assert_eq!(fixes.latest(), Some(searching));
+        assert_eq!(fixes.confirmed_position(), Some((first.lat, first.lon)));
+
+        let second = GpsReading { lat: -33_500_000, lon: -58_500_000, ..first };
+        fixes.record(second);
+        assert_eq!(fixes.confirmed_position(), Some((second.lat, second.lon)));
+    }
 
     fn feed(nmea: &mut Nmea, text: &str) -> Option<Fix> {
         text.bytes().fold(None, |last, b| nmea.push(b).or(last))

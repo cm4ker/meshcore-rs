@@ -299,6 +299,28 @@ fn gps_interval_requires_a_periodic_receiver_and_accepts_whole_hours() {
 }
 
 #[test]
+fn gps_setloc_uses_the_last_confirmed_periodic_position() {
+    let mut m = repeater(1);
+    let cli = |m: &mut Mesh<Repeater>, s: &str| m.app.handle_command(&mut m.ctx, 0, s);
+    m.app.board.has_gps = true;
+    m.app.board.gps_periodic = true;
+    assert_eq!(cli(&mut m, "gps on"), "ok");
+    m.app.take_effects();
+
+    m.app.board.gps = Some(meshcore::gps::GpsReading { lat: 12, lon: 34, in_view: 3, ..Default::default() });
+    assert_eq!(cli(&mut m, "gps setloc"), "no fix");
+    m.app.board.gps_confirmed_position = Some((55_021_000, -73_409_000));
+    assert_eq!(cli(&mut m, "gps diag"), "req:1 fix:0 sats:0 inview:3 heard:0 snr:0");
+    assert_eq!(cli(&mut m, "gps setloc"), "ok");
+    assert_eq!(m.app.prefs.node_lat, 55.021);
+    assert_eq!(m.app.prefs.node_lon, -73.409);
+    assert!(m.app.take_effects().save_prefs);
+
+    assert_eq!(cli(&mut m, "gps off"), "ok");
+    assert_eq!(cli(&mut m, "gps setloc"), "no fix");
+}
+
+#[test]
 fn hosted_room_cannot_change_the_repeater_gps_schedule() {
     let board = BoardInfo { has_gps: true, gps_periodic: true, ..Default::default() };
     let mut room = Repeater::new_room_server(NodePrefs::room_server_defaults(), board);

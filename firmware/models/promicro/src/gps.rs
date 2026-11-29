@@ -13,7 +13,7 @@ use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use log::info;
 use meshcore::gps::GpsReading;
-use meshcore_fw_core::gps::{Fix, Nmea, RmcLock};
+use meshcore_fw_core::gps::{Fix, Nmea, PeriodicFix, RmcLock};
 
 const ACQUISITION_LIMIT: Duration = Duration::from_secs(180);
 
@@ -39,14 +39,14 @@ struct Config {
 #[derive(Clone, Copy)]
 struct State {
     config: Config,
-    reading: Option<GpsReading>,
+    fixes: PeriodicFix,
     pending_time: Option<(u32, Instant)>,
 }
 
 static CONFIG: Signal<CriticalSectionRawMutex, Config> = Signal::new();
 static STATE: Mutex<CriticalSectionRawMutex, Cell<State>> = Mutex::new(Cell::new(State {
     config: Config { interval: None, generation: 0 },
-    reading: None,
+    fixes: PeriodicFix::EMPTY,
     pending_time: None,
 }));
 
@@ -62,7 +62,7 @@ pub fn configure(enabled: bool, interval_mins: u16) {
         snapshot.config.interval = interval;
         if interval.is_none() {
             snapshot.config.generation = snapshot.config.generation.wrapping_add(1);
-            snapshot.reading = None;
+            snapshot.fixes = PeriodicFix::EMPTY;
             snapshot.pending_time = None;
         }
         state.set(snapshot);
@@ -73,10 +73,14 @@ pub fn configure(enabled: bool, interval_mins: u16) {
     }
 }
 
-/// The last position stays visible while the receiver sleeps. UTC is delivered separately so
-/// the CLI cannot reuse an old fix to set the clock.
+/// The latest diagnostic reading from the receiver.
 pub fn reading() -> Option<GpsReading> {
-    STATE.lock(|state| state.get().reading)
+    STATE.lock(|state| state.get().fixes.latest())
+}
+
+/// Coordinates from the last completed acquisition, even if a later search has no fix.
+pub fn confirmed_position() -> Option<(i32, i32)> {
+    STATE.lock(|state| state.get().fixes.confirmed_position())
 }
 
 /// Take one trusted UTC sample with the elapsed time since receiving it added.
@@ -122,7 +126,7 @@ pub async fn task(mut gps: Gps) {
             Either::Second(Ok((fix, epoch, at))) => {
                 STATE.lock(|state| {
                     let mut snapshot = state.get();
-                    snapshot.reading = Some(to_reading(fix, true));
+                    snapshot.fixes.record(to_reading(fix, true));
                     snapshot.pending_time = Some((epoch, at));
                     state.set(snapshot);
                 });
@@ -167,7 +171,7 @@ async fn acquire(gps: &mut Gps) -> (Fix, u32, Instant) {
                 }
                 STATE.lock(|state| {
                     let mut snapshot = state.get();
-                    snapshot.reading = Some(to_reading(fix, false));
+                    snapshot.fixes.record(to_reading(fix, false));
                     state.set(snapshot);
                 });
             }
