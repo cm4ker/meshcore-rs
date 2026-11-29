@@ -87,6 +87,10 @@ pub struct CompanionPrefs {
     /// Round-trip manual paths (`set rtpath on`): a path the app sets for a contact also goes to
     /// the contact, reversed, so its replies come back direct. Off by default.
     pub round_trip_path: bool,
+    /// Anti-storm guards (`set flood.guard on`, custom var `flood_guard`): deduplicate incoming
+    /// `TXT_TYPE_PEER_DATA` retries, rate-limit flood `PATH+ACK` replies, and protect fresh short
+    /// paths from being overwritten by longer detours. Off by default.
+    pub flood_guard: bool,
     /// Fingerprints of the root keys whose signed releases this device installs (see
     /// [`crate::release`]); none = unsigned updates are accepted.
     pub ota_roots: Vec<Fingerprint>,
@@ -169,6 +173,7 @@ impl Default for CompanionPrefs {
             gps_interval: 0,
             adc_multiplier: 0.0,
             round_trip_path: false,
+            flood_guard: false,
             ota_roots: crate::release::default_roots(),
             ota_owners: Vec::new(),
             fw_mode: crate::fwstate::mode::OFF,
@@ -260,6 +265,7 @@ impl CompanionPrefs {
         let _ = writeln!(s, "gps_int={}", self.gps_interval);
         let _ = writeln!(s, "adc_mult={}", Shortest(self.adc_multiplier));
         let _ = writeln!(s, "rt_path={}", b(self.round_trip_path));
+        let _ = writeln!(s, "flood_guard={}", b(self.flood_guard));
         let _ = writeln!(s, "ota_root={}", join_fingerprints(&self.ota_roots, ","));
         let _ = writeln!(s, "ota_owner={}", join_fingerprints(&self.ota_owners, ","));
         let _ = writeln!(s, "fw_mode={}", self.fw_mode);
@@ -331,6 +337,7 @@ impl CompanionPrefs {
                 "gps_int" => p.gps_interval = atoi(v),
                 "adc_mult" => p.adc_multiplier = atof(v) as f32,
                 "rt_path" => p.round_trip_path = flag(),
+                "flood_guard" => p.flood_guard = flag(),
                 "ota_root" => p.ota_roots = parse_fingerprints(v).unwrap_or_default(),
                 "ota_owner" => p.ota_owners = parse_fingerprints(v).unwrap_or_default(),
                 // `fw_pull` before the rename, with the same numbers (on = download, auto = install)
@@ -373,6 +380,7 @@ mod tests {
             fw_server: "server.lan:8095".into(),
             screen_mode: ScreenMode::Manual.code(),
             led_enabled: false,
+            flood_guard: true,
             ..Default::default()
         };
         p.radio.freq_mhz = 869.525;
