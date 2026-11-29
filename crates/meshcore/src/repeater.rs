@@ -234,7 +234,7 @@ pub struct Effects {
     /// The bridge was switched on or off, or moved to another channel: restart its medium.
     #[cfg(feature = "net")]
     pub bridge_changed: bool,
-    /// The GPS was switched on or off (`prefs.gps_enabled`): the firmware powers the receiver.
+    /// The firmware should apply the GPS power and interval preferences.
     pub gps: bool,
     /// Publish a status message now (`send mqtt.status`).
     #[cfg(feature = "net")]
@@ -321,6 +321,8 @@ pub struct BoardInfo {
     pub fw_prev_failed: bool,
     /// A GPS receiver is wired to the board (`gps` CLI); false = this board has none.
     pub has_gps: bool,
+    /// This board can power the GPS at configurable intervals (`gps interval`).
+    pub gps_periodic: bool,
     /// A speaker is wired to the board (`set buzzer`); false = this board has none.
     pub has_buzzer: bool,
     /// A screen is wired to the board (`set screen`); false = this board has none.
@@ -330,6 +332,8 @@ pub struct BoardInfo {
     /// The receiver's latest reading, kept by the firmware for the `gps` CLI; none while the
     /// receiver is off or silent.
     pub gps: Option<GpsReading>,
+    /// Last confirmed coordinates, in millionths of a degree, for a periodic GPS receiver.
+    pub gps_confirmed_position: Option<(i32, i32)>,
 }
 
 pub struct Repeater {
@@ -2268,9 +2272,37 @@ impl Repeater {
         if !self.board.has_gps {
             return "Can't find GPS".into();
         }
+        if self.board.gps_periodic {
+            if self.room.is_some() {
+                return "Error: GPS is managed by the host repeater".into();
+            }
+            if arg == "sync" {
+                return if self.prefs.gps_enabled {
+                    "GPS synchronizes automatically after a stable fix".into()
+                } else {
+                    "Error: GPS is off".into()
+                };
+            }
+            if arg == "interval" {
+                return format!("> {} h", self.prefs.gps_interval_mins / GPS_MINUTES_PER_HOUR);
+            }
+            if let Some(value) = arg.strip_prefix("interval ") {
+                let hours = value.trim().parse::<u16>().ok().filter(|hours| (1..=MAX_GPS_INTERVAL_HOURS).contains(hours));
+                let Some(hours) = hours else {
+                    return format!("Error: GPS interval must be 1-{MAX_GPS_INTERVAL_HOURS} hours");
+                };
+                self.prefs.gps_interval_mins = hours * GPS_MINUTES_PER_HOUR;
+                self.effects.gps = true;
+                self.save_prefs();
+                return format!("OK - {hours} h");
+            }
+        }
         match arg {
             "on" | "off" => {
                 self.prefs.gps_enabled = arg == "on";
+                if self.board.gps_periodic && !self.prefs.gps_enabled {
+                    self.board.gps_confirmed_position = None;
+                }
                 self.effects.gps = true;
                 self.save_prefs();
                 "ok".into()
@@ -2284,15 +2316,22 @@ impl Repeater {
                 }
                 None => "no fix".into(),
             },
-            "setloc" => match self.board.gps.filter(|g| g.valid) {
-                Some(g) => {
-                    self.prefs.node_lat = crate::util::i32_div_10n(g.lat, 6);
-                    self.prefs.node_lon = crate::util::i32_div_10n(g.lon, 6);
-                    self.save_prefs();
-                    "ok".into()
+            "setloc" => {
+                let position = if self.board.gps_periodic {
+                    self.board.gps_confirmed_position
+                } else {
+                    self.board.gps.filter(|g| g.valid).map(|g| (g.lat, g.lon))
+                };
+                match position {
+                    Some((lat, lon)) => {
+                        self.prefs.node_lat = crate::util::i32_div_10n(lat, 6);
+                        self.prefs.node_lon = crate::util::i32_div_10n(lon, 6);
+                        self.save_prefs();
+                        "ok".into()
+                    }
+                    None => "no fix".into(),
                 }
-                None => "no fix".into(),
-            },
+            }
             "diag" => {
                 let req = self.prefs.gps_enabled as u8;
                 match self.board.gps {
@@ -2308,7 +2347,12 @@ impl Repeater {
                     return "off".into();
                 }
                 let (fix, sats) = self.board.gps.map_or((false, 0), |g| (g.valid, g.satellites));
-                format!("on, active, {}, {} sats", if fix { "fix" } else { "no fix" }, sats)
+                let fix = if fix { "fix" } else { "no fix" };
+                if self.board.gps_periodic {
+                    format!("on, periodic {} h, {fix}, {sats} sats", self.prefs.gps_interval_mins / GPS_MINUTES_PER_HOUR)
+                } else {
+                    format!("on, active, {fix}, {sats} sats")
+                }
             }
             _ => "error".into(),
         }

@@ -7,6 +7,9 @@ use core::cell::Cell;
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_time::Instant;
+use meshcore::gps::GpsReading;
+use meshcore::rtc::DEFAULT_EPOCH;
+use meshcore::util::epoch_to_datetime;
 
 /// A reading older than this is stale: the receiver stopped talking.
 const FRESH_MS: u64 = 5000;
@@ -34,6 +37,32 @@ pub struct Fix {
     pub time: Option<u32>,
 }
 
+/// The latest diagnostic sample and the position confirmed by a completed GPS acquisition.
+#[derive(Clone, Copy)]
+pub struct PeriodicFix {
+    latest: Option<GpsReading>,
+    confirmed_position: Option<(i32, i32)>,
+}
+
+impl PeriodicFix {
+    pub const EMPTY: Self = Self { latest: None, confirmed_position: None };
+
+    pub fn record(&mut self, reading: GpsReading) {
+        self.latest = Some(reading);
+        if reading.valid {
+            self.confirmed_position = Some((reading.lat, reading.lon));
+        }
+    }
+
+    pub fn latest(&self) -> Option<GpsReading> {
+        self.latest
+    }
+
+    pub fn confirmed_position(&self) -> Option<(i32, i32)> {
+        self.confirmed_position
+    }
+}
+
 /// One constellation's satellites, from its GSV sentences.
 #[derive(Clone, Copy)]
 struct Sky {
@@ -57,6 +86,7 @@ pub struct Nmea {
     days: Option<u32>,
     /// Seconds since midnight, from the latest GGA or RMC.
     day_secs: Option<u32>,
+    last_rmc: Option<Option<u32>>,
     /// Satellites by constellation (talker), from the GSV sentences of each.
     sky: [Sky; 6],
 }
@@ -75,8 +105,15 @@ impl Nmea {
             fix: Fix { valid: false, lat: 0, lon: 0, alt_mm: 0, satellites: 0, in_view: 0, heard: 0, best_snr: 0, time: None },
             days: None,
             day_secs: None,
+            last_rmc: None,
             sky: [Sky { talker: [0; 2], in_view: 0, heard: 0, best_snr: 0, heard_now: 0, best_now: 0 }; 6],
         }
+    }
+
+    /// The most recent reading returned by [`Self::push`] was a valid RMC with UTC, an invalid
+    /// RMC, or another sentence (`Some(Some(epoch))`, `Some(None)`, or `None` respectively).
+    pub fn last_rmc(&self) -> Option<Option<u32>> {
+        self.last_rmc
     }
 
     /// One byte from the receiver; an intact GGA, RMC or GSV sentence ending with it updates the
@@ -121,7 +158,7 @@ impl Nmea {
         for (slot, field) in f.iter_mut().zip(fields) {
             *slot = field;
         }
-        match kind {
+        self.last_rmc = match kind {
             // time, lat, N/S, lon, E/W, quality, satellites, HDOP, altitude, M, ...
             b"GGA" => {
                 self.day_secs = time_of_day(f[0]).or(self.day_secs);
@@ -133,6 +170,7 @@ impl Nmea {
                 if let Some(mm) = number(f[8], 3) {
                     self.fix.alt_mm = mm.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                 }
+                None
             }
             // time, status, lat, N/S, lon, E/W, speed, course, date, ...
             b"RMC" => {
@@ -140,6 +178,12 @@ impl Nmea {
                 self.fix.valid = f[1] == b"A";
                 self.position(f[2], f[3], f[4], f[5]);
                 self.days = date(f[8]).or(self.days);
+                let utc = if self.fix.valid && talker.len() == 2 && line[star + 1..].len() == 2 {
+                    rmc_utc(f[0], f[8])
+                } else {
+                    None
+                };
+                Some(utc)
             }
             // messages, this message, satellites in view, then per satellite: id, elevation,
             // azimuth, SNR (empty while not heard); NMEA 4.1 adds a signal id at the end
@@ -170,9 +214,10 @@ impl Nmea {
                 self.fix.in_view = sum(|s| s.in_view);
                 self.fix.heard = sum(|s| s.heard);
                 self.fix.best_snr = self.sky.iter().map(|s| s.best_snr).max().unwrap_or(0);
+                None
             }
             _ => return false,
-        }
+        };
         self.fix.time = match (self.days, self.day_secs) {
             (Some(d), Some(s)) => Some(d * 86_400 + s),
             _ => None,
@@ -249,6 +294,72 @@ fn date(s: &[u8]) -> Option<u32> {
     Some(era * 146_097 + doe - 719_468)
 }
 
+/// Parse UTC only from the time and date in a single RMC.
+fn rmc_utc(time: &[u8], day: &[u8]) -> Option<u32> {
+    let (hms, suffix) = time.split_at_checked(6)?;
+    let fraction_valid = match suffix {
+        [] => true,
+        [b'.', digits @ ..] => !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    };
+    if !fraction_valid || !hms.iter().all(u8::is_ascii_digit) || &hms[4..] == b"60" || !day.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let epoch = date(day)? * 86_400 + time_of_day(hms)?;
+    // The loose date parser normalizes dates such as April 31 into the following month.
+    let (_, _, actual_day, _, _, _) = epoch_to_datetime(epoch);
+    (number(&day[..2], 0)? as u32 == actual_day).then_some(epoch)
+}
+
+/// Acquire trusted GPS time once per receive session.
+#[derive(Default)]
+pub struct RmcLock {
+    candidate: Option<RmcRun>,
+    locked: bool,
+}
+
+struct RmcRun {
+    first_epoch: u32,
+    last_epoch: u32,
+    first_ms: u64,
+    last_ms: u64,
+}
+
+impl RmcLock {
+    /// Consume the latest RMC update and return the UTC epoch on acquisition.
+    pub fn observe(&mut self, update: Option<Option<u32>>, now_ms: u64) -> Option<u32> {
+        const MAX_GAP_MS: u64 = 2_500;
+        const STABLE_SECS: u32 = 3;
+
+        if self.locked {
+            return None;
+        }
+        let sample = update?;
+        let Some(epoch) = sample.filter(|&t| t >= DEFAULT_EPOCH) else {
+            self.candidate = None;
+            return None;
+        };
+        if let Some(run) = &mut self.candidate {
+            if epoch == run.last_epoch {
+                return None; // A duplicate confirms no passage of time.
+            }
+            if now_ms.checked_sub(run.last_ms).is_some_and(|gap| gap <= MAX_GAP_MS)
+                && (1..=2).contains(&epoch.saturating_sub(run.last_epoch))
+            {
+                run.last_epoch = epoch;
+                run.last_ms = now_ms;
+                if now_ms - run.first_ms >= u64::from(STABLE_SECS) * 1_000 && epoch - run.first_epoch >= STABLE_SECS {
+                    self.locked = true;
+                    return Some(epoch);
+                }
+                return None;
+            }
+        }
+        self.candidate = Some(RmcRun { first_epoch: epoch, last_epoch: epoch, first_ms: now_ms, last_ms: now_ms });
+        None
+    }
+}
+
 /// The latest reading and when it came.
 static LATEST: Mutex<CriticalSectionRawMutex, Cell<Option<(Fix, u64)>>> = Mutex::new(Cell::new(None));
 
@@ -273,6 +384,28 @@ pub fn latest() -> Option<Fix> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unsuccessful_periodic_search_keeps_the_last_confirmed_position() {
+        let mut fixes = PeriodicFix::EMPTY;
+        let searching = GpsReading { lat: 12, lon: 34, in_view: 3, ..Default::default() };
+        fixes.record(searching);
+        assert_eq!(fixes.confirmed_position(), None);
+        assert_eq!(fixes.latest(), Some(searching));
+
+        let first = GpsReading { valid: true, lat: 55_021_000, lon: 73_409_000, ..Default::default() };
+        fixes.record(first);
+        assert_eq!(fixes.confirmed_position(), Some((first.lat, first.lon)));
+
+        // A later acquisition publishes diagnostics but times out without a confirmed reading.
+        fixes.record(searching);
+        assert_eq!(fixes.latest(), Some(searching));
+        assert_eq!(fixes.confirmed_position(), Some((first.lat, first.lon)));
+
+        let second = GpsReading { lat: -33_500_000, lon: -58_500_000, ..first };
+        fixes.record(second);
+        assert_eq!(fixes.confirmed_position(), Some((second.lat, second.lon)));
+    }
+
     fn feed(nmea: &mut Nmea, text: &str) -> Option<Fix> {
         text.bytes().fold(None, |last, b| nmea.push(b).or(last))
     }
@@ -293,6 +426,107 @@ mod tests {
         let fix = feed(&mut n, south_west).unwrap();
         assert_eq!((fix.lat, fix.lon), (-33_500_000, -58_500_000));
         assert_eq!(fix.time, Some(1_735_689_601));
+    }
+
+    fn rmc(n: &mut Nmea, time: &str, status: &str, date: &str) -> Fix {
+        let line = format!("$GNRMC,{time},{status},5501.2345,N,07324.5678,E,0.02,,{date},,,A*00");
+        feed(n, &with_checksum(&line)).unwrap()
+    }
+
+    #[test]
+    fn rmc_time_requires_a_valid_status_and_both_fields_on_the_same_sentence() {
+        let mut n = Nmea::new();
+        let valid = rmc(&mut n, "123519.00", "A", "231026");
+        assert_eq!(n.last_rmc(), Some(valid.time));
+        for (time, status, date) in [
+            ("123520", "V", "231026"),
+            ("123520", "A", ""),
+            ("", "A", "231026"),
+            ("123520", "A", "230026"),
+            ("123520", "A", "310426"),
+            ("123520", "A", "290225"),
+            ("123520", "A", "001026"),
+            ("250520", "A", "231026"),
+            ("125960", "A", "231026"),
+            ("123520.", "A", "231026"),
+            ("123520.1x", "A", "231026"),
+            ("0123520", "A", "231026"),
+        ] {
+            rmc(&mut n, time, status, date);
+            assert_eq!(n.last_rmc(), Some(None), "{time},{status},{date}");
+        }
+        let leap_day = rmc(&mut n, "000000", "A", "290224");
+        assert_eq!(n.last_rmc(), Some(Some(1_709_164_800)));
+        assert_eq!(leap_day.time, Some(1_709_164_800));
+    }
+
+    #[test]
+    fn only_rmc_updates_report_utc_and_their_own_date_at_midnight() {
+        let mut n = Nmea::new();
+        let last = rmc(&mut n, "235959.50", "A", "311226").time.unwrap();
+        assert_eq!(n.last_rmc(), Some(Some(last)));
+
+        let gsv = with_checksum("$GPGSV,1,1,01,01,40,083,46*00");
+        assert_eq!(feed(&mut n, &gsv).unwrap().time, Some(last));
+        assert_eq!(n.last_rmc(), None);
+        let gga = with_checksum("$GNGGA,000000,5501.2345,N,07324.5678,E,1,08,0.9,120.5,M,46.9,M,,*00");
+        assert!(feed(&mut n, &gga).unwrap().time.is_some());
+        assert_eq!(n.last_rmc(), None);
+
+        rmc(&mut n, "000000", "A", "010127");
+        assert_eq!(n.last_rmc(), Some(Some(last + 1)));
+    }
+
+    #[test]
+    fn rmc_lock_needs_three_seconds_and_emits_once() {
+        let mut lock = RmcLock::default();
+        let t = DEFAULT_EPOCH;
+        assert_eq!(lock.observe(Some(Some(t)), 0), None);
+        assert_eq!(lock.observe(Some(Some(t + 1)), 1_000), None);
+        assert_eq!(lock.observe(None, 1_600), None); // unrelated GGA/GSV
+        assert_eq!(lock.observe(Some(Some(t + 1)), 1_700), None);
+        assert_eq!(lock.observe(Some(Some(t + 2)), 2_000), None);
+        assert_eq!(lock.observe(Some(Some(t + 3)), 3_000), Some(t + 3));
+        assert_eq!(lock.observe(Some(None), 4_000), None);
+        assert_eq!(lock.observe(Some(Some(t + 5)), 5_000), None);
+
+        let mut lock = RmcLock::default();
+        assert_eq!(lock.observe(Some(Some(t)), 0), None);
+        assert_eq!(lock.observe(Some(Some(t + 2)), 2_500), None);
+        assert_eq!(lock.observe(Some(Some(t + 3)), 3_500), Some(t + 3));
+    }
+
+    #[test]
+    fn rmc_lock_does_not_count_repeated_fixes_or_clock_jumps_as_stability() {
+        let mut lock = RmcLock::default();
+        let t = DEFAULT_EPOCH;
+        assert_eq!(lock.observe(Some(Some(t)), 0), None);
+        assert_eq!(lock.observe(Some(Some(t)), 2_400), None);
+        assert_eq!(lock.observe(Some(Some(t + 1)), 2_600), None); // stale despite duplicate
+        assert_eq!(lock.observe(Some(Some(t + 2)), 3_600), None);
+        assert_eq!(lock.observe(Some(Some(t + 3)), 4_600), None);
+        assert_eq!(lock.observe(Some(Some(t + 4)), 5_600), Some(t + 4));
+
+        for samples in [
+            [(None, 1_500), (Some(t + 2), 2_000), (Some(t + 3), 3_000)], // invalid RMC
+            [(Some(t), 1_500), (Some(t + 1), 2_000), (Some(t + 3), 3_000)], // backstep
+            [(Some(t + 5), 1_500), (Some(t + 6), 2_500), (Some(t + 7), 3_000)], // jump in UTC
+            [(Some(t + 2), 3_501), (Some(t + 3), 4_500), (Some(t + 4), 5_500)], // gap in arrivals
+        ] {
+            let mut lock = RmcLock::default();
+            assert_eq!(lock.observe(Some(Some(t)), 0), None);
+            assert_eq!(lock.observe(Some(Some(t + 1)), 1_000), None);
+            for (utc, at) in samples {
+                assert_eq!(lock.observe(Some(utc), at), None, "{samples:?}");
+            }
+        }
+        let mut lock = RmcLock::default();
+        for i in 0..4 {
+            assert_eq!(lock.observe(Some(Some(t - 4 + i)), u64::from(i) * 1_000), None);
+        }
+        for i in 0..4 {
+            assert_eq!(lock.observe(Some(Some(t + i)), 4_000 + u64::from(i) * 100), None);
+        }
     }
 
     #[test]

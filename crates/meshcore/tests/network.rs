@@ -328,6 +328,86 @@ fn gps_cli_on_a_repeater() {
 }
 
 #[test]
+fn gps_interval_requires_a_periodic_receiver_and_accepts_whole_hours() {
+    let mut m = repeater(1);
+    let cli = |m: &mut Mesh<Repeater>, s: &str| m.app.handle_command(&mut m.ctx, 0, s);
+
+    m.app.board.gps_periodic = true;
+    assert_eq!(cli(&mut m, "gps interval"), "Can't find GPS");
+    m.app.board.has_gps = true;
+    m.app.board.gps_periodic = false;
+    assert_eq!(cli(&mut m, "gps interval"), "error");
+    assert_eq!(cli(&mut m, "gps interval 15"), "error");
+    assert!(!m.app.effects.gps);
+    assert!(!m.app.effects.save_prefs);
+
+    m.app.board.gps_periodic = true;
+    assert_eq!(cli(&mut m, "gps interval"), "> 1 h");
+    assert_eq!(cli(&mut m, "gps"), "off");
+    assert_eq!(cli(&mut m, "gps sync"), "Error: GPS is off");
+    assert!(!m.app.effects.gps);
+    assert!(!m.app.effects.save_prefs);
+    for hours in [1, 48] {
+        assert_eq!(cli(&mut m, &format!("gps interval {hours}")), format!("OK - {hours} h"));
+        let effects = m.app.take_effects();
+        assert!(effects.gps && effects.save_prefs);
+        assert_eq!(m.app.prefs.gps_interval_mins, hours * 60);
+        assert_eq!(cli(&mut m, "gps interval"), format!("> {hours} h"));
+    }
+    for value in ["0", "49", "-3", "1.5", "15 h"] {
+        assert_eq!(cli(&mut m, &format!("gps interval {value}")), "Error: GPS interval must be 1-48 hours");
+    }
+    assert_eq!(m.app.prefs.gps_interval_mins, 48 * 60);
+    assert!(!m.app.effects.gps);
+    assert!(!m.app.effects.save_prefs);
+    assert_eq!(cli(&mut m, "gps on"), "ok");
+    assert_eq!(cli(&mut m, "gps"), "on, periodic 48 h, no fix, 0 sats");
+    assert_eq!(cli(&mut m, "gps sync"), "GPS synchronizes automatically after a stable fix");
+    let effects = m.app.take_effects();
+    assert!(effects.gps && effects.save_prefs);
+    assert_eq!(cli(&mut m, "gps off"), "ok");
+    assert_eq!(cli(&mut m, "gps"), "off");
+    let effects = m.app.take_effects();
+    assert!(effects.gps && effects.save_prefs);
+}
+
+#[test]
+fn gps_setloc_uses_the_last_confirmed_periodic_position() {
+    let mut m = repeater(1);
+    let cli = |m: &mut Mesh<Repeater>, s: &str| m.app.handle_command(&mut m.ctx, 0, s);
+    m.app.board.has_gps = true;
+    m.app.board.gps_periodic = true;
+    assert_eq!(cli(&mut m, "gps on"), "ok");
+    m.app.take_effects();
+
+    m.app.board.gps = Some(meshcore::gps::GpsReading { lat: 12, lon: 34, in_view: 3, ..Default::default() });
+    assert_eq!(cli(&mut m, "gps setloc"), "no fix");
+    m.app.board.gps_confirmed_position = Some((55_021_000, -73_409_000));
+    assert_eq!(cli(&mut m, "gps diag"), "req:1 fix:0 sats:0 inview:3 heard:0 snr:0");
+    assert_eq!(cli(&mut m, "gps setloc"), "ok");
+    assert_eq!(m.app.prefs.node_lat, 55.021);
+    assert_eq!(m.app.prefs.node_lon, -73.409);
+    assert!(m.app.take_effects().save_prefs);
+
+    assert_eq!(cli(&mut m, "gps off"), "ok");
+    assert_eq!(cli(&mut m, "gps setloc"), "no fix");
+}
+
+#[test]
+fn hosted_room_cannot_change_the_repeater_gps_schedule() {
+    let board = BoardInfo { has_gps: true, gps_periodic: true, ..Default::default() };
+    let mut room = Repeater::new_room_server(NodePrefs::room_server_defaults(), board);
+    let mut m = repeater(1);
+    for cmd in ["gps interval 12", "gps on", "gps off"] {
+        assert_eq!(room.handle_command(&mut m.ctx, 0, cmd), "Error: GPS is managed by the host repeater");
+    }
+    assert_eq!(room.prefs.gps_interval_mins, 60);
+    assert!(!room.prefs.gps_enabled);
+    assert!(!room.effects.gps);
+    assert!(!room.effects.save_prefs);
+}
+
+#[test]
 fn neighbour_table_from_zero_hop_repeater_advert() {
     let mut r = repeater(1);
     let mut other = repeater(5);

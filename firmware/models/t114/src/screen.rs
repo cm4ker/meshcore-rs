@@ -26,7 +26,7 @@ impl promicro::repeater_app::Extras for Extras {
         true
     }
 
-    fn set_gps(&mut self, on: bool) {
+    fn set_gps(&mut self, on: bool, _interval_mins: u16) {
         crate::gps::GPS_ON.signal(on);
     }
 
