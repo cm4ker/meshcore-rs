@@ -77,13 +77,23 @@ pub struct Chip {
 
 /// What a board adds around the repeater: the T114 its screen and its GPS.
 pub trait Extras {
-    /// A GPS receiver is wired (`gps` CLI).
+    /// A GPS receiver is polled by the repeater loop (T114).
     fn has_gps(&self) -> bool {
         false
     }
 
-    /// The GPS on or off (`gps on|off`, and at boot).
-    fn set_gps(&mut self, _on: bool) {}
+    /// The board acquires GPS fixes at intervals and reports confirmed UTC itself.
+    fn gps_periodic(&self) -> bool {
+        false
+    }
+
+    /// Apply the GPS switch and any board-specific acquisition interval.
+    fn set_gps(&mut self, _on: bool, _interval_mins: u16) {}
+
+    /// New UTC from a completed GPS acquisition on a board with periodic GPS.
+    fn take_gps_time(&mut self) -> Option<u32> {
+        None
+    }
 
     /// A speaker is wired (`set buzzer` is offered).
     fn has_buzzer(&self) -> bool {
@@ -361,7 +371,8 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
         bootloader_version: Some(board::bootloader_version()),
         ble_ota_name: sd::present().then(|| ota_name(&prefs.node_name)),
         sensor_scan: sensors.scan.clone(),
-        has_gps: extras.has_gps(),
+        has_gps: extras.has_gps() || extras.gps_periodic(),
+        gps_periodic: extras.gps_periodic(),
         has_buzzer: extras.has_buzzer(),
         has_screen: extras.has_screen(),
         has_led: true,
@@ -405,7 +416,7 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
     });
     // the GPS, if the board has one; the button wakes the board from `poweroff`, and on a board
     // with a screen turns its pages
-    extras.set_gps(mesh.app.prefs.gps_enabled);
+    extras.set_gps(mesh.app.prefs.gps_enabled, mesh.app.prefs.gps_interval_mins);
     let (mut gps_fix_since, mut next_gps_time) = (None::<u64>, 0u64);
     let mut ble_pin: Option<u32> = None;
     println!("Ready. Type CLI commands (e.g. 'get name', 'set name X', 'get radio', 'neighbors').");
@@ -581,28 +592,34 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
 
         // the GPS for the `gps` CLI, and the clock from it once a fix has held for a moment, and
         // again every half hour (upstream `MicroNMEALocationProvider::loop`)
-        if extras.has_gps() {
-            let reading = extras.gps();
+        if extras.has_gps() || extras.gps_periodic() {
+            let enabled = mesh.app.prefs.gps_enabled;
+            let reading = if enabled { extras.gps() } else { None };
             mesh.app.board.gps = reading;
             if let Some(r) = room.as_mut() {
                 r.app.board.gps = reading;
             }
-            match reading.filter(|g| g.valid) {
-                Some(g) => {
-                    let since = *gps_fix_since.get_or_insert(now);
-                    if now >= since + GPS_FIX_SETTLE_MS
-                        && now >= next_gps_time
-                        && let Some(t) = g.time
-                    {
-                        next_gps_time = now + GPS_TIME_SYNC_MS;
-                        if t.abs_diff(mesh.ctx.current_time()) > 2 {
-                            info!("GPS: clock set to {t}");
-                            mesh.ctx.set_current_time(t);
-                        }
-                        mesh.app.timesync.note_set(&mesh.ctx, Clock::Trusted, Some(Source::Gps));
-                    }
+            let periodic = extras.gps_periodic();
+            let utc = if periodic {
+                extras.take_gps_time().filter(|_| enabled)
+            } else if let Some(g) = reading.filter(|g| g.valid) {
+                let since = *gps_fix_since.get_or_insert(now);
+                if now >= since + GPS_FIX_SETTLE_MS && now >= next_gps_time && let Some(t) = g.time {
+                    next_gps_time = now + GPS_TIME_SYNC_MS;
+                    Some(t)
+                } else {
+                    None
                 }
-                None => gps_fix_since = None,
+            } else {
+                gps_fix_since = None;
+                None
+            };
+            if let Some(t) = utc {
+                if periodic || t.abs_diff(mesh.ctx.current_time()) > 2 {
+                    info!("GPS: clock set to {t}");
+                    mesh.ctx.set_current_time(t);
+                }
+                mesh.app.timesync.note_set(&mesh.ctx, Clock::Trusted, Some(Source::Gps));
             }
         }
 
@@ -756,9 +773,12 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
             }
         }
         if fx.gps {
-            extras.set_gps(mesh.app.prefs.gps_enabled);
+            extras.set_gps(mesh.app.prefs.gps_enabled, mesh.app.prefs.gps_interval_mins);
         }
         if fx.power_off {
+            if extras.gps_periodic() {
+                extras.set_gps(false, mesh.app.prefs.gps_interval_mins);
+            }
             println!("Powering off (the button turns it on again)...");
             save(&store, Blob::Clock, &mesh.ctx.current_time().to_le_bytes());
             let _ = radio.sleep();

@@ -20,6 +20,9 @@ pub const LOOP_DETECT_MINIMAL: u8 = 1;
 pub const LOOP_DETECT_MODERATE: u8 = 2;
 pub const LOOP_DETECT_STRICT: u8 = 3;
 
+pub(crate) const GPS_MINUTES_PER_HOUR: u16 = 60;
+pub(crate) const MAX_GPS_INTERVAL_HOURS: u16 = 48;
+
 /// How a board's screen wakes (`set screen auto|manual|off`, the `screen` custom variable).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ScreenMode {
@@ -107,6 +110,8 @@ pub struct NodePrefs {
     /// A GPS receiver (`gps on`/`off`) is powered; `advert_loc_policy` decides if adverts carry the
     /// position. Only boards with a receiver (`BoardInfo::has_gps`) act on it.
     pub gps_enabled: bool,
+    /// Whole hours between GPS acquisitions, kept as minutes for the timer and saved format.
+    pub gps_interval_mins: u16,
     /// Battery reading calibration (`set adc.multiplier`, upstream `adc_mult`) on boards that take
     /// one; 0 = the board's own.
     pub adc_multiplier: f32,
@@ -243,6 +248,7 @@ impl Default for NodePrefs {
             discovery_mod_timestamp: 0,
             powersaving_enabled: false,
             gps_enabled: false,
+            gps_interval_mins: GPS_MINUTES_PER_HOUR,
             adc_multiplier: 0.0,
             dynamic_cr: false,
             #[cfg(feature = "net")]
@@ -425,6 +431,7 @@ impl NodePrefs {
         let _ = writeln!(s, "discovery_mod_ts={}", self.discovery_mod_timestamp);
         let _ = writeln!(s, "powersaving={}", b(self.powersaving_enabled));
         let _ = writeln!(s, "gps={}", b(self.gps_enabled));
+        let _ = writeln!(s, "gps_interval={}", self.gps_interval_mins);
         let _ = writeln!(s, "adc_mult={}", Shortest(self.adc_multiplier));
         let _ = writeln!(s, "dyn_cr={}", b(self.dynamic_cr));
         #[cfg(feature = "net")]
@@ -509,6 +516,14 @@ impl NodePrefs {
                 "discovery_mod_ts" => p.discovery_mod_timestamp = atoi(v),
                 "powersaving" => p.powersaving_enabled = flag(),
                 "gps" => p.gps_enabled = flag(),
+                "gps_interval" => {
+                    if let Ok(minutes) = v.parse::<u16>()
+                        && (1..=MAX_GPS_INTERVAL_HOURS * GPS_MINUTES_PER_HOUR).contains(&minutes)
+                    {
+                        // Older builds saved arbitrary whole minutes. Never shorten their pause.
+                        p.gps_interval_mins = minutes.div_ceil(GPS_MINUTES_PER_HOUR) * GPS_MINUTES_PER_HOUR;
+                    }
+                }
                 "adc_mult" => p.adc_multiplier = (atof(v) as f32).clamp(0.0, 10.0),
                 "dyn_cr" => p.dynamic_cr = flag(),
                 #[cfg(feature = "net")]
@@ -654,6 +669,7 @@ mod tests {
         p.fw_channel = 1;
         p.fw_source = alloc::vec![0xCE, 0x5B, 0x93];
         p.gps_enabled = true;
+        p.gps_interval_mins = 2880;
         p.screen_mode = ScreenMode::Manual.code();
         p.led_enabled = false;
         let q = NodePrefs::deserialize(&p.serialize());
@@ -687,5 +703,22 @@ mod tests {
         let q = NodePrefs::deserialize("name=X\nbogus=1\n");
         assert_eq!(q.node_name, "X");
         assert_eq!(q.flood_max, 64);
+        assert_eq!(q.gps_interval_mins, 60);
+    }
+
+    #[test]
+    fn saved_gps_intervals_round_up_to_whole_hours() {
+        for (saved, expected) in [(1, 60), (59, 60), (60, 60), (61, 120), (90, 120), (1440, 1440), (2880, 2880)] {
+            let prefs = NodePrefs::deserialize(&alloc::format!("gps_interval={saved}\n"));
+            assert_eq!(prefs.gps_interval_mins, expected);
+            assert_eq!(NodePrefs::deserialize(&prefs.serialize()).gps_interval_mins, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_saved_gps_intervals_keep_the_default() {
+        for value in ["", "0", "2881", "1.5", "-3", "15 min"] {
+            assert_eq!(NodePrefs::deserialize(&alloc::format!("gps_interval={value}\n")).gps_interval_mins, 60);
+        }
     }
 }

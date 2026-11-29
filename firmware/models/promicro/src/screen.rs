@@ -193,7 +193,7 @@ pub fn repeater_view(ui: &mut Ui, mesh: &Mesh<Repeater>, ble_window: Option<(u32
     View { page: ui.page(), page_idx, pages, bar: Bar { ble, batt_mv: (batt_mv > 0).then_some(batt_mv) }, body, alert, pin: None }
 }
 
-/// The Pro Micro around the repeater: the screen, turned with the button, and no GPS. Without a
+/// The Pro Micro around the repeater: the screen, the button and optional board GPS. Without a
 /// panel the interface is not run at all: an unseen page turn would still send adverts and, on the
 /// home page, power the node off.
 pub struct Extras {
@@ -205,6 +205,26 @@ pub struct Extras {
 }
 
 impl crate::repeater_app::Extras for Extras {
+    #[cfg(feature = "mesh-repeater-gps")]
+    fn gps_periodic(&self) -> bool {
+        true
+    }
+
+    #[cfg(feature = "mesh-repeater-gps")]
+    fn set_gps(&mut self, on: bool, interval_mins: u16) {
+        crate::gps::configure(on, interval_mins);
+    }
+
+    #[cfg(feature = "mesh-repeater-gps")]
+    fn gps(&self) -> Option<meshcore::gps::GpsReading> {
+        crate::gps::reading()
+    }
+
+    #[cfg(feature = "mesh-repeater-gps")]
+    fn take_gps_time(&mut self) -> Option<u32> {
+        crate::gps::take_time()
+    }
+
     fn has_buzzer(&self) -> bool {
         self.buzzer
     }

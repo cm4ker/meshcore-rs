@@ -11,6 +11,8 @@ nfc-pins-as-gpio = ["embassy-nrf/nfc-pins-as-gpio"]
 # those sensors turn on (`--features extra-sensors`), and the others do not need. Linear sensors
 # need no feature — add them with `sensor add`.
 extra-sensors = ["meshcore-fw-core/extra-sensors"]
+# Quectel L76K on the Mesh Repeater board's switched GPS connector.
+mesh-repeater-gps = []
 # the T114's installer (its LED; no swap: it never took updates that way)
 t114 = []
 # the T096 flash layout and installer using its TX LED

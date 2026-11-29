@@ -194,6 +194,8 @@ pub fn system_off() -> ! {
             w.set_pin(15, true); // LED
             w.set_pin(13, true); // radio supply
             w.set_pin(17, true); // RXEN
+            #[cfg(feature = "mesh-repeater-gps")]
+            w.set_pin(24, true); // GPS supply
         });
         // the speaker's line, should the PWM have left it high
         pac::P1.outclr().write(|w| w.set_pin(6, true));

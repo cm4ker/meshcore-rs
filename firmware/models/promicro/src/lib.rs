@@ -18,6 +18,8 @@ pub mod companion;
 pub mod companion_app;
 pub mod console;
 pub mod flash;
+#[cfg(feature = "mesh-repeater-gps")]
+pub mod gps;
 pub mod i2c;
 pub mod oled;
 pub mod ota;

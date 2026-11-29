@@ -10,6 +10,8 @@ use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
 
 use embassy_executor::Spawner;
+#[cfg(feature = "mesh-repeater-gps")]
+use embassy_nrf::gpio::{Level, Output, OutputDrive};
 use embassy_nrf::interrupt::{self, InterruptExt, Priority};
 use embassy_nrf::temp::{self, Temp};
 use embassy_nrf::usb::Driver;
@@ -17,6 +19,8 @@ use embassy_nrf::usb::vbus_detect::HardwareVbusDetect;
 use embassy_nrf::{bind_interrupts, config, peripherals, saadc, spim, twim, usb};
 use embassy_time::Instant;
 use promicro::console::Heap;
+#[cfg(feature = "mesh-repeater-gps")]
+use promicro::gps;
 use promicro::repeater_app::{self, Chip};
 use promicro::screen::{Extras, RepeaterUi};
 use promicro::{Spec, board, buzzer, console, oled, sd};
@@ -89,6 +93,17 @@ async fn app(spawner: Spawner) {
         irq.set_priority(Priority::P3);
     }
     let parts = promicro::board_parts!(p, Irqs);
+    #[cfg(feature = "mesh-repeater-gps")]
+    {
+        interrupt::UARTE0.set_priority(Priority::P3);
+        spawner
+            .spawn(gps::task(gps::Gps {
+                uarte: p.UARTE0,
+                rx: p.P0_22,
+                tx: p.P0_20,
+                enable: Output::new(p.P0_24, Level::Low, OutputDrive::Standard),
+            }).unwrap());
+    }
     // the panel answers on the shared I2C (or not: the board then runs headless), and the speaker
     // is on the board's tone pin
     let screen = oled::Oled::probe(parts.i2c).await;
