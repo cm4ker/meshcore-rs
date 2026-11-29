@@ -56,15 +56,31 @@ def load_segments(path):
     return sorted(segs)
 
 
-def flat_image(segments, chip=NRF52840_CHIP):
+def flat_image(segments, chip=NRF52840_CHIP, zero_crc=False):
     """The app from its lowest to its highest address (gaps 0xFF, padded to a word), then the
-    trailer; and the load address."""
+    trailer; and the load address. With `zero_crc=True`, appends a 4-byte padding word before
+    the trailer chosen so the Nordic CRC-16 of the whole image (app + trailer) is 0x0000:
+    that passes DFU post-validation while leaving `bank_0_crc == 0` in Adafruit bootloader
+    settings (so in-place LoRa/BLE OTA updates stay enabled even after BLE DFU)."""
     start = segments[0][0]
     end = max(a + len(b) for a, b in segments)
     app = bytearray(b"\xff" * (end - start))
     for addr, blob in segments:
         app[addr - start:addr - start + len(blob)] = blob
     app += b"\xff" * (-len(app) % 4)
+    if zero_crc:
+        app_len = len(app) + 4
+        hdr = TRAILER_MAGIC + struct.pack("<III", app_len, start, chip) + bytes(12)
+        h_base = hashlib.sha256(app)
+        crc_base = crc16(app)
+        for nonce in range(1 << 20):
+            pad = struct.pack("<I", nonce)
+            h = h_base.copy()
+            h.update(pad)
+            trailer = hdr + h.digest()
+            if crc16(pad + trailer, crc_base) == 0:
+                return bytes(app + pad + trailer), start
+        raise RuntimeError("failed to find zero-CRC padding nonce")
     trailer = TRAILER_MAGIC + struct.pack("<III", len(app), start, chip) + bytes(12) + hashlib.sha256(app).digest()
     return bytes(app + trailer), start
 
@@ -80,9 +96,9 @@ def to_uf2(regions, family):
     return bytes(out)
 
 
-def crc16(data):
+def crc16(data, init=0xFFFF):
     """Nordic's `crc16_compute` (CRC-16/CCITT-FALSE), the one the DFU init packet carries."""
-    crc = 0xFFFF
+    crc = init
     for b in data:
         crc = ((crc >> 8) | (crc << 8)) & 0xFFFF
         crc ^= b
@@ -128,9 +144,10 @@ def main():
     ap.add_argument("--bin", help="also write the image for updates over the app link")
     ap.add_argument("--family", type=lambda s: int(s, 0), default=NRF52840_FAMILY)
     ap.add_argument("--data", action="append", default=[], metavar="FILE@ADDR", help="more flash contents for the UF2")
-    ap.add_argument("--dfu-zip", help="also write the image as a DFU package for serial DFU (web flashers)")
+    ap.add_argument("--dfu-zip", help="also write the image as a DFU package for serial/BLE DFU")
+    ap.add_argument("--zero-crc", action="store_true", help="tune a 4-byte padding word so DFU CRC-16 is 0x0000 (keeps in-place OTA enabled after BLE DFU)")
     args = ap.parse_args()
-    image, start = flat_image(load_segments(args.elf))
+    image, start = flat_image(load_segments(args.elf), zero_crc=args.zero_crc)
     extra = [data_region(d) for d in args.data]
     for addr, data in [(start, image)] + extra:
         if addr + len(data) > UF2_FLASH_END:

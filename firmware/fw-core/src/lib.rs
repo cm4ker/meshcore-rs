@@ -20,6 +20,7 @@ pub mod radio;
 pub mod sensors;
 pub mod storage;
 pub mod sx1262;
+pub mod upstream_lfs;
 
 
 // the executor's wake-up hook, which only firmware builds provide

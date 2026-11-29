@@ -402,6 +402,65 @@ pub struct Repeater {
     bad_logins: RateLimiter,
     /// An admin's last timestamp moved since the ACL was last saved.
     stamps_dirty: bool,
+    /// Optional overflow dedup table and stale-flood TTL state (`seen.size` > 160, `flood.ttl` > 0).
+    guard: Option<Box<FloodGuard>>,
+}
+
+struct FloodGuard {
+    extra_seen: Vec<[u8; crate::MAX_HASH_SIZE]>,
+    extra_next: usize,
+    flood_ttl_ms: u32,
+    n_flood_expired: u32,
+}
+
+impl FloodGuard {
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn resize_extra(&mut self, extra_cap: usize) {
+        let old_cap = self.extra_seen.len();
+        if extra_cap == old_cap {
+            return;
+        }
+        if extra_cap == 0 {
+            self.extra_seen.clear();
+            self.extra_next = 0;
+            return;
+        }
+        let mut next = alloc::vec![[0; crate::MAX_HASH_SIZE]; extra_cap];
+        let keep = old_cap.min(extra_cap);
+        let mut count = 0usize;
+        if old_cap > 0 {
+            let start = (self.extra_next + old_cap - keep) % old_cap;
+            for i in 0..keep {
+                let h = self.extra_seen[(start + i) % old_cap];
+                if h != [0; crate::MAX_HASH_SIZE] {
+                    next[count] = h;
+                    count += 1;
+                }
+            }
+        }
+        self.extra_seen = next;
+        self.extra_next = count % extra_cap;
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn push_extra(&mut self, h: [u8; crate::MAX_HASH_SIZE]) {
+        if !self.extra_seen.is_empty() {
+            let len = self.extra_seen.len();
+            self.extra_seen[self.extra_next] = h;
+            self.extra_next = (self.extra_next + 1) % len;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn contains_extra(&self, h: &[u8; crate::MAX_HASH_SIZE]) -> bool {
+        !self.extra_seen.is_empty() && self.extra_seen.contains(h)
+    }
 }
 
 impl Mesh<Repeater> {
@@ -494,6 +553,7 @@ impl Repeater {
             wifi_ota_key: String::new(),
             bad_logins: RateLimiter::new(BAD_LOGINS_MAX, BAD_LOGINS_SECS),
             stamps_dirty: false,
+            guard: None,
         }
     }
 
@@ -530,8 +590,68 @@ impl Repeater {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn guard_mut(&mut self) -> &mut FloodGuard {
+        self.guard.get_or_insert_with(|| {
+            Box::new(FloodGuard { extra_seen: Vec::new(), extra_next: 0, flood_ttl_ms: 0, n_flood_expired: 0 })
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    pub fn set_seen_capacity(&mut self, cap: usize) {
+        let extra = cap.clamp(crate::tables::MAX_PACKET_HASHES, crate::tables::MAX_SEEN_CAPACITY)
+            - crate::tables::MAX_PACKET_HASHES;
+        if extra == 0 {
+            if let Some(g) = &mut self.guard {
+                g.resize_extra(0);
+            }
+        } else {
+            self.guard_mut().resize_extra(extra);
+        }
+    }
+
+    pub fn seen_capacity(&self) -> usize {
+        crate::tables::MAX_PACKET_HASHES + self.guard.as_ref().map_or(0, |g| g.extra_seen.len())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    pub fn set_flood_ttl_secs(&mut self, secs: u8) {
+        if secs == 0 {
+            if let Some(g) = &mut self.guard {
+                g.flood_ttl_ms = 0;
+            }
+        } else {
+            self.guard_mut().flood_ttl_ms = secs as u32 * 1000;
+        }
+    }
+
+    pub fn flood_expired(&self) -> u32 {
+        self.guard.as_ref().map_or(0, |g| g.n_flood_expired)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn apply_flood_prefs(&mut self) {
+        if self.room.is_none() {
+            if self.prefs.seen_size as usize > crate::tables::MAX_PACKET_HASHES {
+                self.set_seen_capacity(self.prefs.seen_size as usize);
+            }
+            if self.prefs.flood_ttl > 0 {
+                self.set_flood_ttl_secs(self.prefs.flood_ttl);
+            }
+        }
+    }
+
     /// Arm timers and queue the boot advert (call once after `Mesh::begin`).
     pub fn start(&mut self, ctx: &mut MeshCtx) {
+        self.apply_flood_prefs();
         self.update_advert_timer(ctx);
         self.update_flood_advert_timer(ctx);
         self.send_self_advertisement(ctx, BOOT_ADVERT_DELAY, false);
@@ -1173,6 +1293,46 @@ const MAX_LOOP_MODERATE: [u8; 4] = [0, 2, 1, 1];
 const MAX_LOOP_STRICT: [u8; 4] = [0, 1, 1, 1];
 
 impl MeshApp for Repeater {
+    const HAS_EXTRA_SEEN: bool = true;
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn extra_was_seen(&mut self, ctx: &mut MeshCtx, pkt: &Packet) -> bool {
+        if let Some(g) = &self.guard
+            && g.contains_extra(&pkt.calculate_hash())
+        {
+            if pkt.is_route_direct() {
+                ctx.tables.direct_dups += 1;
+            } else {
+                ctx.tables.flood_dups += 1;
+            }
+            return true;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn extra_mark_seen(&mut self, evicted: [u8; crate::MAX_HASH_SIZE]) {
+        if let Some(g) = &mut self.guard {
+            g.push_extra(evicted);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn purge_expired_floods(&mut self, ctx: &mut MeshCtx) {
+        if let Some(g) = &mut self.guard
+            && g.flood_ttl_ms > 0
+        {
+            let dropped = ctx.purge_stale_floods(g.flood_ttl_ms as u64);
+            g.n_flood_expired = g.n_flood_expired.saturating_add(dropped);
+        }
+    }
+
     fn on_recv_packet_pre(&mut self, _ctx: &mut MeshCtx, pkt: &Packet) {
         self.recv_region = match pkt.route_type() {
             ROUTE_TYPE_TRANSPORT_FLOOD => self.regions.find_match(pkt, REGION_DENY_FLOOD).map(|r| r.id),
@@ -1898,6 +2058,9 @@ impl Repeater {
         }
         if cmd.starts_with("clear stats") {
             ctx.reset_stats();
+            if let Some(g) = &mut self.guard {
+                g.n_flood_expired = 0;
+            }
             return "(OK - stats reset)".into();
         }
         #[cfg(feature = "net")]
@@ -2023,8 +2186,8 @@ impl Repeater {
         if serial && (cmd == "stats-packets" || cmd.starts_with("stats-packets ")) {
             let s = &ctx.stats;
             return format!(
-                "{{\"recv\":{},\"sent\":{},\"flood_tx\":{},\"direct_tx\":{},\"flood_rx\":{},\"direct_rx\":{},\"recv_errors\":{}}}",
-                s.n_packets_recv, s.n_packets_sent, s.n_sent_flood, s.n_sent_direct, s.n_recv_flood, s.n_recv_direct, s.n_recv_errors
+                "{{\"recv\":{},\"sent\":{},\"flood_tx\":{},\"direct_tx\":{},\"flood_rx\":{},\"direct_rx\":{},\"recv_errors\":{},\"flood_expired\":{}}}",
+                s.n_packets_recv, s.n_packets_sent, s.n_sent_flood, s.n_sent_direct, s.n_recv_flood, s.n_recv_direct, s.n_recv_errors, self.flood_expired()
             );
         }
         if serial && (cmd == "stats-radio" || cmd.starts_with("stats-radio ")) {
@@ -2325,6 +2488,10 @@ impl Repeater {
             if p.fw_source.is_empty() { "> auto".into() } else { format!("> {}", self.fw_source_label()) }
         } else if cfg.starts_with("dyncr") {
             format!("> {}", onoff(p.dynamic_cr))
+        } else if cfg.starts_with("seen.size") && self.room.is_none() {
+            format!("> {}", p.seen_size)
+        } else if cfg.starts_with("flood.ttl") && self.room.is_none() {
+            format!("> {}", p.flood_ttl)
         } else if cfg.starts_with("room") && self.room.is_none() {
             format!("> {}", onoff(p.room))
         } else if cfg.starts_with("allow.read.only") {
@@ -2472,6 +2639,38 @@ impl Repeater {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn set_seen_size(&mut self, v: &str) -> String {
+        let v = v.trim();
+        let n = if v == "default" { crate::tables::MAX_PACKET_HASHES as u32 } else { atoi(v) };
+        if (crate::tables::MAX_PACKET_HASHES as u32..=crate::tables::MAX_SEEN_CAPACITY as u32).contains(&n) {
+            self.prefs.seen_size = n as u16;
+            self.set_seen_capacity(n as usize);
+            self.save_prefs();
+            format!("OK - seen table size {n}")
+        } else {
+            format!("Error: range is {}-{}", crate::tables::MAX_PACKET_HASHES, crate::tables::MAX_SEEN_CAPACITY)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn set_flood_ttl(&mut self, v: &str) -> String {
+        let v = v.trim();
+        let secs = if v == "off" { 0 } else { atoi(v) };
+        if secs == 0 || (5..=60).contains(&secs) {
+            self.prefs.flood_ttl = secs as u8;
+            self.set_flood_ttl_secs(secs as u8);
+            self.save_prefs();
+            if secs == 0 { "OK - flood ttl off".into() } else { format!("OK - flood ttl {secs}s") }
+        } else {
+            "Error: 0 (off) or 5-60 seconds".into()
+        }
+    }
+
     fn handle_set(&mut self, ctx: &mut MeshCtx, serial: bool, cfg: &str) -> String {
         #[cfg(feature = "net")]
         if let Some(r) = self.handle_set_network(cfg) {
@@ -2583,6 +2782,14 @@ impl Repeater {
             self.prefs.dynamic_cr = v.starts_with("on");
             self.save_prefs();
             format!("OK - dynamic coding rate {}", if self.prefs.dynamic_cr { "on" } else { "off" })
+        } else if let Some(v) = cfg.strip_prefix("seen.size ")
+            && self.room.is_none()
+        {
+            self.set_seen_size(v)
+        } else if let Some(v) = cfg.strip_prefix("flood.ttl ")
+            && self.room.is_none()
+        {
+            self.set_flood_ttl(v)
         } else if let Some(v) = cfg.strip_prefix("allow.read.only ") {
             self.prefs.allow_read_only = v.starts_with("on");
             self.save_prefs();

@@ -43,8 +43,8 @@ import zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "ota-lora"))
 from meshcore_ota import (  # noqa: E402
-    DEFAULT_DELTA_TOOL, ERRORS, REPO, describe_device, describe_envelope, envelope_pieces, find_base, load_firmware, log,
-    make_delta, store_image,
+    DEFAULT_DELTA_TOOL, ERRORS, OTA_COMMIT_ALLOW_NO_ROLLBACK, OTA_ERR_NO_ROLLBACK_SPACE, REPO, confirm_no_rollback,
+    describe_device, describe_envelope, envelope_pieces, find_base, load_firmware, log, make_delta, store_image,
 )
 
 # run as the release's program (PyInstaller), away from the repository and its image stores
@@ -304,6 +304,8 @@ async def main():
     ap.add_argument("--images", type=pathlib.Path, help="image store (delta bases)")
     ap.add_argument("--delta-tool", type=pathlib.Path, default=DEFAULT_DELTA_TOOL)
     ap.add_argument("--no-delta", action="store_true", help="always send the whole image")
+    ap.add_argument("--allow-no-rollback", action="store_true",
+                    help="if staging has no room for a rollback plan, install the verified image without rollback")
     ap.add_argument("--raw", action="store_true",
                     help="send the whole image uncompressed: the device only checks it at the end (slow, but "
                     "it gets firmware whose commit of a compressed update fails onto a new one)")
@@ -418,15 +420,28 @@ async def main():
         took = max(time.time() - start, 1e-3)
         log(f"transfer done in {took:.0f} s ({len(payload) / took / 1024:.1f} KiB/s); "
             "committing (the device rebuilds and verifies the image)")
-        try:
-            # Sent without the BLE write's own confirmation: the device builds and checks the image
-            # before it can confirm anything, and on an S3 that takes about 30 s, as long as a BLE
-            # write may wait (the write then failed although the commit went through). Its answer
-            # comes as a notification once it is done.
-            reply = await link.request(bytes([OTA_COMMIT]), timeout=120, confirm=False)
-        except Exception as e:  # rebuilding the image stalls the device; a BLE link may drop meanwhile
-            log(f"no answer to the commit ({e or type(e).__name__})")
-            reply = None
+        async def send_commit(flags=0):
+            frame = bytes([OTA_COMMIT, flags]) if flags else bytes([OTA_COMMIT])
+            try:
+                # Sent without the BLE write's own confirmation: the device builds and checks the image
+                # before it can confirm anything, and on an S3 that takes about 30 s, as long as a BLE
+                # write may wait (the write then failed although the commit went through). Its answer
+                # comes as a notification once it is done.
+                return await link.request(frame, timeout=120, confirm=False)
+            except Exception as e:  # rebuilding the image stalls the device; a BLE link may drop meanwhile
+                log(f"no answer to the commit ({e or type(e).__name__})")
+                return None
+
+        reply = await send_commit()
+        if reply is not None and reply[0] == OTA_ERR_NO_ROLLBACK_SPACE:
+            if confirm_no_rollback(args.allow_no_rollback):
+                after = "WITHOUT rollback"
+                log("re-committing without rollback")
+                reply = await send_commit(OTA_COMMIT_ALLOW_NO_ROLLBACK)
+            else:
+                with contextlib.suppress(Exception):
+                    await link.request(bytes([OTA_ABORT]), timeout=10)
+                sys.exit(f"commit aborted: {ERRORS[OTA_ERR_NO_ROLLBACK_SPACE]}")
         if reply is None:
             with contextlib.suppress(Exception):
                 await link.close()
