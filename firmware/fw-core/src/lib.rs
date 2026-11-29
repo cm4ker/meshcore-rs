@@ -10,6 +10,7 @@ extern crate alloc;
 
 pub mod companion;
 pub mod crash;
+pub mod ds3231;
 pub mod esp_ota_trial;
 pub mod frames;
 pub mod fwtext;

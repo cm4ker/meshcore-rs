@@ -31,6 +31,7 @@ use meshcore::repeater::{BLE_OTA_WINDOW_MINS, BoardInfo, Repeater};
 use meshcore::timesync::{Clock, Source};
 use meshcore::util::{Shortest, to_hex};
 use meshcore::{PRV_KEY_SIZE, PUB_KEY_SIZE};
+use meshcore_fw_core::ds3231::Rtc;
 use meshcore_fw_core::links::{BLE_CONNECTED, BLE_OUT};
 use meshcore_fw_core::noise::NoiseFloor;
 use meshcore_fw_core::radio::{LoraRadio, RxEvent, with_tx_watchdog};
@@ -345,14 +346,13 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
 
     // ---- mesh
     let rng_seed: [u8; 16] = entropy[32..48].try_into().unwrap();
-    // wall clock: never behind the build time, the last time saved to flash (survives power
-    // loss), or the copy in RAM (survives resets; +2 s covers the reboot itself)
+    // Clock fallback: build time, flash (survives power loss), or retained RAM
+    // (survives resets; +2 s covers the reboot itself).
     let ram_epoch = board::clock_load().map(|t| t.saturating_add(2)).unwrap_or(0);
     let saved_epoch = load(&store, Blob::Clock)
         .and_then(|d| d.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())))
         .unwrap_or(0);
     let epoch: u32 = spec.build_epoch.parse::<u32>().unwrap_or(0).max(saved_epoch.saturating_add(1)).max(ram_epoch);
-    board::clock_store(epoch);
     let ctx = MeshCtx::new(self_id.clone(), rng_seed, radio.params(), epoch);
     let board_info = BoardInfo {
         manufacturer: spec.manufacturer.into(),
@@ -393,7 +393,25 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
         let b = &mut mesh.app.board;
         (b.fw_rollback, b.fw_prev, b.fw_skip, b.fw_prev_failed) = updates.previous(s);
     }
+    // T114 also uses this loop but does not look for an external RTC.
+    let (mut rtc, rtc_epoch) = if spec.release_board == meshcore::release::board::PROMICRO {
+        match Rtc::probe(i2c).await {
+            Some((rtc, epoch)) => (Some(rtc), epoch),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    let rtc_epoch = rtc_epoch.filter(|&t| t >= meshcore::rtc::DEFAULT_EPOCH);
     mesh.begin(now_ms());
+    if let Some(epoch) = rtc_epoch {
+        // Anchor the sample to current uptime. Leave TimeSync free to correct it.
+        mesh.ctx.set_current_time(epoch);
+        info!("RTC: using DS3231 time");
+    } else if rtc.is_some() {
+        info!("RTC: no valid DS3231 time yet, using the clock fallback");
+    }
+    board::clock_store(rtc_epoch.unwrap_or(epoch));
     mesh.app.start(&mut mesh.ctx);
     // a boot chirp only if the node asked for sound: a board may have no speaker soldered
     extras.boot_sound(!mesh.app.prefs.buzzer_quiet);
@@ -640,6 +658,13 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
                 }
                 None => gps_fix_since = None,
             }
+        }
+
+        if let Some(epoch) = mesh.app.timesync.take_trusted_update()
+            && let Some(rtc) = rtc.as_mut()
+            && !rtc.set_time(epoch).await
+        {
+            warn!("RTC: unable to save synchronized time to DS3231");
         }
 
         // the screen and the button

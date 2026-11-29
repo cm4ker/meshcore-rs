@@ -1976,6 +1976,7 @@ impl Repeater {
         }
         if cmd.starts_with("clkreboot") {
             ctx.set_current_time(DEFAULT_EPOCH);
+            self.timesync.note_set(ctx, timesync::Clock::Unknown, None);
             self.effects.reboot = true;
             return "OK - rebooting".into();
         }

@@ -160,12 +160,16 @@ fn the_first_beacon_sets_every_clock() {
     net.run(4 * 60_000);
     assert!(net.beacons().is_empty(), "the first beacon comes 5 minutes after boot");
     assert_eq!(net.nodes[FAR].app.timesync.clock(), Clock::Unknown);
+    assert_eq!(net.nodes[FAR].app.timesync.take_trusted_update(), None);
     net.run(3 * 60_000);
     assert_eq!(net.beacons().len(), 1);
     for i in [GATEWAY, MIDDLE, FAR] {
         assert_eq!(net.nodes[i].app.timesync.clock(), Clock::Trusted, "node {i}");
         // the sim sends without air time, so the correction for it shows: at most two transmissions
         assert!(net.off(i).abs() < 2_000, "node {i} is {} ms off", net.off(i));
+        let node = &mut net.nodes[i];
+        assert!(node.app.timesync.take_trusted_update().is_some(), "node {i} accepted signed time");
+        assert_eq!(node.app.timesync.take_trusted_update(), None);
     }
     assert_eq!(net.requests_from(FAR), 0, "listen: nothing sent");
 }
@@ -175,10 +179,12 @@ fn a_played_beacon_never_moves_a_clock_back() {
     let mut net = Net::new(timesync::Mode::Listen);
     net.run(7 * 60_000);
     let beacon = net.beacons()[0].clone();
+    assert!(net.nodes[FAR].app.timesync.take_trusted_update().is_some());
     net.run(2 * 3_600_000);
     let before = net.off(FAR);
     net.replay_to(FAR, &beacon);
     assert_eq!(net.off(FAR), before, "two hours behind: not taken");
+    assert_eq!(net.nodes[FAR].app.timesync.take_trusted_update(), None);
     assert_eq!(net.requests_from(FAR), 0, "listen: does not ask either");
 }
 
@@ -205,6 +211,7 @@ fn a_beacon_far_behind_makes_an_auto_node_ask_and_go_back() {
 fn a_forged_or_far_jumping_beacon_is_not_taken() {
     let mut net = Net::new(timesync::Mode::Listen);
     net.run(7 * 60_000);
+    assert!(net.nodes[FAR].app.timesync.take_trusted_update().is_some());
     let before = net.off(FAR);
     let g = timesync::channel();
     for (key, ahead) in [(LocalIdentity::from_seed(&[1; 32]), 1_000), (server_key(), 86_400_000)] {
@@ -217,6 +224,7 @@ fn a_forged_or_far_jumping_beacon_is_not_taken() {
         let n = pkt.write_to(&mut raw).unwrap();
         net.replay_to(FAR, &raw[..n]);
         assert!((net.off(FAR) - before).abs() < 200, "forged or a day ahead: not taken");
+        assert_eq!(net.nodes[FAR].app.timesync.take_trusted_update(), None);
     }
     let status = { let n = &net.nodes[FAR]; n.app.timesync.status(&n.ctx) };
     assert!(status.contains("refused"), "{status}");
@@ -233,6 +241,50 @@ fn time_sync_by_hand_asks_through_the_middle_repeater() {
     assert_eq!(net.nodes[FAR].app.timesync.clock(), Clock::Trusted);
     assert!(net.off(FAR).abs() < 1_000, "{} ms off", net.off(FAR));
     assert!(!net.nodes[FAR].app.prefs.time_gateway.is_empty(), "the gateway is kept for the next boot");
+    assert!(net.nodes[FAR].app.timesync.take_trusted_update().is_some());
+}
+
+#[test]
+fn trusted_updates_include_repeated_gps_sync_at_the_same_time() {
+    let mut m = node(12, prefs(timesync::Mode::Listen));
+    assert_eq!(m.app.timesync.take_trusted_update(), None);
+    for _ in 0..2 {
+        // The GPS can confirm the current clock without moving it.
+        m.app.timesync.note_set(&m.ctx, Clock::Trusted, Some(timesync::Source::Gps));
+        assert_eq!(m.app.timesync.take_trusted_update(), Some(NODE_EPOCH));
+        assert_eq!(m.app.timesync.take_trusted_update(), None);
+    }
+}
+
+#[test]
+fn the_latest_trusted_update_keeps_its_accepted_time_until_consumed() {
+    let mut m = node(12, prefs(timesync::Mode::Listen));
+    let server = server_key();
+    // At uptime zero, the fractional UTC second precedes startup.
+    for (offset_ms, nonce) in [(123, [1; NONCE_LEN]), (1_123, [2; NONCE_LEN])] {
+        let token = Token::signed(&server, SERVER_BASE_MS + offset_ms, nonce);
+        assert!(m.app.timesync.on_server_token(&mut m.ctx, &token, 0));
+    }
+    m.poll(5_000);
+    assert_eq!(m.app.timesync.take_trusted_update(), Some((SERVER_BASE_MS / 1000) as u32 + 1));
+    assert_eq!(m.app.timesync.take_trusted_update(), None);
+}
+
+#[test]
+fn manual_clock_changes_discard_a_pending_trusted_update() {
+    let mut m = node(12, prefs(timesync::Mode::Listen));
+    for (cmd, sender_timestamp, clock) in [
+        (format!("time {}", NODE_EPOCH + 10), 0, Clock::Approx),
+        // The phone's remote command carries its epoch in the sender timestamp.
+        ("clock sync".into(), NODE_EPOCH + 20, Clock::Approx),
+        ("clkreboot".into(), 0, Clock::Unknown),
+    ] {
+        m.app.timesync.note_set(&m.ctx, Clock::Trusted, Some(timesync::Source::Gps));
+        let reply = m.app.handle_command(&mut m.ctx, sender_timestamp, &cmd);
+        assert!(reply.starts_with("OK"), "{reply}");
+        assert_eq!(m.app.timesync.clock(), clock);
+        assert_eq!(m.app.timesync.take_trusted_update(), None);
+    }
 }
 
 #[test]
