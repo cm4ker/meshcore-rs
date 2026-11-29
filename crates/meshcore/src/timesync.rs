@@ -303,6 +303,8 @@ pub struct TimeSync {
     trusted_at: u64,
     /// The last trusted setting: where from, when (uptime), how far off it may be (ms).
     last: Option<(Source, u64, u32)>,
+    /// The latest trusted epoch awaiting persistence by the firmware.
+    trusted_update: Option<u32>,
     /// The last time the node refused or failed, for `time.status`.
     note: String,
     gateways: Vec<Gateway>,
@@ -339,6 +341,7 @@ impl TimeSync {
             clock: Clock::Unknown,
             trusted_at: 0,
             last: None,
+            trusted_update: None,
             note: String::new(),
             gateways: Vec::new(),
             pending: None,
@@ -381,9 +384,15 @@ impl TimeSync {
         self.clock
     }
 
+    /// Take the UTC seconds from the latest accepted trusted setting, if any.
+    pub fn take_trusted_update(&mut self) -> Option<u32> {
+        self.trusted_update.take()
+    }
+
     /// Something else set the clock: by hand, the phone or SNTP ([`Clock::Approx`]), or GPS.
     pub fn note_set(&mut self, ctx: &MeshCtx, clock: Clock, source: Option<Source>) {
         self.clock = clock;
+        self.trusted_update = (clock == Clock::Trusted && source.is_some()).then(|| ctx.current_time());
         if clock == Clock::Trusted {
             self.trusted_at = ctx.now;
             self.last = source.map(|s| (s, ctx.now, 1000));
@@ -412,6 +421,7 @@ impl TimeSync {
         self.clock = Clock::Trusted;
         self.trusted_at = ctx.now;
         self.last = Some((source, ctx.now, err_ms));
+        self.trusted_update = u32::try_from(est_ms / 1000).ok();
         self.note.clear();
         self.retries = 0;
         if matches!(self.ask_at, Some((_, Why::Boot))) {
