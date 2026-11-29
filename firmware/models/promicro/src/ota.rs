@@ -490,27 +490,39 @@ impl<const LENDS: bool> FirmwareTarget for InPlaceTarget<LENDS> {
     }
 
     fn activate(&mut self, size: u32) -> bool {
-        self.activate_checked(size).is_ok()
+        self.activate_with(size, false).is_ok()
     }
 
-    fn activate_checked(&mut self, size: u32) -> Result<(), OtaError> {
+    fn activate_with(&mut self, size: u32, allow_no_rollback: bool) -> Result<(), OtaError> {
         let Some((plan, trial_hash)) = self.check_plan(size) else {
             log::warn!("OTA: the plan does not make the image it should");
             return Err(OtaError::FlashError);
         };
-        match self.plan_back(&plan) {
-            PlanBack::Ready => {}
-            PlanBack::NoRoom => return Err(OtaError::NoRollbackSpace),
+        let has_back = match self.plan_back(&plan) {
+            PlanBack::Ready => true,
+            PlanBack::NoRoom if allow_no_rollback => {
+                log::warn!("OTA: no room for rollback plan beside update; installing without rollback (confirmed)");
+                false
+            }
+            PlanBack::NoRoom => {
+                log::warn!("OTA: no room for rollback plan beside update; confirmation required");
+                return Err(OtaError::NoRollbackSpace);
+            }
             PlanBack::Failed => {
                 log::warn!("OTA: rollback plan failed: not installed");
                 return Err(OtaError::FlashError);
             }
-        }
+        };
         let own = own();
         let mut store = self.store.borrow_mut();
         let skip = FwRecord::load(&mut store).skip;
-        // the update runs on trial; the verified plan back is the way to this firmware
-        let record = FwRecord { trial: Some(0), skip, trial_hash, ..FwRecord::left(own) };
+        let record = if has_back {
+            // the update runs on trial; the verified plan back is the way to this firmware
+            FwRecord { trial: Some(0), skip, trial_hash, ..FwRecord::left(own) }
+        } else {
+            // large jump whose forward plan filled staging: SHA-256 verified, confirmed without rollback
+            FwRecord { skip, ..FwRecord::default() }
+        };
         if !record.save(&mut store) {
             log::warn!("OTA: no room to record the update");
             return Err(OtaError::FlashError);
