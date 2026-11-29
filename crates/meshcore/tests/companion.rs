@@ -1200,6 +1200,19 @@ fn gps_cli_on_a_companion() {
     assert!(!a.app.prefs.gps_enabled);
 }
 
+#[test]
+fn dutycycle_survives_reload() {
+    let mut a = companion(1, "Alice");
+    let cli = |m: &mut Mesh<Companion>, command: &str| m.app.handle_command(&mut m.ctx, false, command);
+    for percent in [1, 5, 10, 100] {
+        assert_eq!(cli(&mut a, &format!("set dutycycle {percent}")), format!("OK - {percent}.0%"));
+        assert!(a.app.take_effects().save_prefs);
+
+        a.app.prefs = CompanionPrefs::deserialize(&a.app.prefs.serialize(), 22);
+        assert_eq!(cli(&mut a, "get dutycycle"), format!("> {percent}.0%"));
+    }
+}
+
 /// `adc.multiplier` as on a repeater: only on boards that take one, over the CLI and as a custom
 /// variable, 0 = the board's own, kept in prefs.
 #[test]
@@ -2456,6 +2469,80 @@ fn mcrs_info_on_companion_and_repeater() {
 }
 
 #[test]
+fn binary_requests_get_a_large_repeater_acl_in_pages() {
+    use meshcore::mcrs::{McrsInfo, OPCODE, SUB_ACL_PAGE, SUB_INFO, cap};
+    use meshcore::repeater::{MAX_CLIENTS, PERM_ACL_ADMIN, PERM_ACL_READ_WRITE};
+
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut r = repeater(2);
+    let rk = pub_key(&r);
+
+    let mut acl = Vec::new();
+    let mut expected = Vec::new();
+    for index in 0..MAX_CLIENTS {
+        let seed = if index == 0 { 1 } else { (index + 2) as u8 };
+        let identity = LocalIdentity::from_seed(&[seed; 32]);
+        let permissions = if index == 0 { PERM_ACL_ADMIN } else { PERM_ACL_READ_WRITE };
+        // The persisted ACL record starts with the public key and permissions.
+        let mut record = [0; 136];
+        record[..32].copy_from_slice(identity.pub_key());
+        record[32] = permissions;
+        acl.extend_from_slice(&record);
+        expected.extend_from_slice(&identity.pub_key()[..6]);
+        expected.push(permissions);
+    }
+    r.app.acl_load(&acl, &r.ctx.self_id);
+
+    r.app.start(&mut r.ctx);
+    air.run(&mut [&mut a, &mut r], 20_000);
+    let mut login = vec![CMD_SEND_LOGIN];
+    login.extend_from_slice(&rk);
+    login.extend_from_slice(b"password");
+    cmd(&mut a, &login);
+    air.run(&mut [&mut a, &mut r], 10_000);
+    let logged_in = only(&frames(&mut a), PUSH_CODE_LOGIN_SUCCESS);
+    assert_eq!(logged_in.len(), 1);
+    assert_eq!(logged_in[0][1] & 1, 1, "admin");
+
+    let mut request = |body: &[u8]| {
+        let mut req = vec![CMD_SEND_BINARY_REQ];
+        req.extend_from_slice(&rk);
+        req.extend_from_slice(body);
+        let sent = cmd(&mut a, &req);
+        assert_eq!(&sent[0][..2], &[RESP_CODE_SENT, 0], "direct request");
+        air.run(&mut [&mut a, &mut r], 10_000);
+        let mut replies = only(&frames(&mut a), PUSH_CODE_BINARY_RESPONSE);
+        assert_eq!(replies.len(), 1, "exactly one app response to {body:?}");
+        let reply = replies.pop().unwrap();
+        assert_eq!(&reply[2..6], &sent[0][2..6], "request tag");
+        assert!(reply.len() <= MAX_FRAME_SIZE);
+        reply[6..].to_vec()
+    };
+
+    let info = request(&[OPCODE, SUB_INFO]);
+    assert_ne!(McrsInfo::decode(&info).unwrap().caps & cap::ACL_PAGES, 0);
+
+    let legacy = request(&[0x05, 0, 0]);
+    let (rows, padding) = legacy.split_at(22 * 7);
+    assert_eq!(rows, &expected[..22 * 7]);
+    assert!(padding.iter().all(|&byte| byte == 0));
+
+    let mut offset = 0;
+    let mut all_rows = Vec::new();
+    for returned in [21, 11] {
+        let page = request(&[OPCODE, SUB_ACL_PAGE, offset]);
+        assert_eq!(&page[..3], &[SUB_ACL_PAGE, MAX_CLIENTS as u8, returned]);
+        let (rows, padding) = page[3..].split_at(usize::from(returned) * 7);
+        all_rows.extend_from_slice(rows);
+        assert!(padding.iter().all(|&byte| byte == 0));
+        offset += returned;
+    }
+    assert_eq!(all_rows, expected);
+}
+
+#[test]
 fn mcrs_peer_data_ack_path_return_retries_and_offline_queue() {
     use meshcore::mcrs::{self, MAX_PEER_DATA_LEN, McrsInfo, SUB_INFO, SUB_PEER_DATA_WAITING, SUB_SEND_PEER_DATA, SUB_SYNC_PEER_DATA, cap};
 
@@ -2580,4 +2667,228 @@ fn mcrs_peer_data_ack_path_return_retries_and_offline_queue() {
     assert_eq!(synced_big[0][9], 0xFF, "arrived direct");
     assert_eq!(synced_big[0][16], MAX_PEER_DATA_LEN as u8);
     assert_eq!(&synced_big[0][17..], &big_payload[..]);
+}
+
+#[test]
+fn repeater_seen_size_and_flood_ttl_flags() {
+    use meshcore::packet::{PAYLOAD_TYPE_GRP_TXT, Packet, ROUTE_TYPE_DIRECT, ROUTE_TYPE_FLOOD};
+
+    let mut r = repeater(1);
+    r.app.start(&mut r.ctx);
+    // Defaults stay conservative (identical to pre-change behaviour)
+    assert_eq!(r.app.handle_command(&mut r.ctx, 0, "get seen.size"), "> 160");
+    assert_eq!(r.app.handle_command(&mut r.ctx, 0, "get flood.ttl"), "> 0");
+    assert_eq!(r.app.seen_capacity(), 160);
+
+    // Validation bounds
+    assert!(r.app.handle_command(&mut r.ctx, 0, "set seen.size 100").starts_with("Error:"));
+    assert!(r.app.handle_command(&mut r.ctx, 0, "set seen.size 999").starts_with("Error:"));
+    assert!(r.app.handle_command(&mut r.ctx, 0, "set flood.ttl 2").starts_with("Error:"));
+    assert!(r.app.handle_command(&mut r.ctx, 0, "set flood.ttl 90").starts_with("Error:"));
+
+    // Enable larger seen table and 10s flood TTL
+    assert_eq!(r.app.handle_command(&mut r.ctx, 0, "set seen.size 512"), "OK - seen table size 512");
+    assert_eq!(r.app.seen_capacity(), 512);
+    assert_eq!(r.app.handle_command(&mut r.ctx, 0, "set flood.ttl 10"), "OK - flood ttl 10s");
+
+    // Feed a relayed flood packet and stall TX for 12s (past 10s TTL) -> must expire
+    let mut flood_pkt = Packet::with_type(PAYLOAD_TYPE_GRP_TXT);
+    flood_pkt.set_route_type(ROUTE_TYPE_FLOOD);
+    flood_pkt.set_payload(&[0x11, 0x22, 0x33, 0x44, 0x55]);
+    let mut raw_flood = [0u8; 255];
+    let n_flood = flood_pkt.write_to(&mut raw_flood).unwrap();
+    r.on_rx_frame(1_000, &raw_flood[..n_flood], 10.0, -70.0);
+
+    // Also feed a direct packet addressed to this repeater as next hop -> must NOT expire
+    let mut direct_pkt = Packet::with_type(PAYLOAD_TYPE_GRP_TXT);
+    direct_pkt.set_route_type(ROUTE_TYPE_DIRECT);
+    direct_pkt.set_path(1, &[r.ctx.self_id.pub_key()[0]]);
+    direct_pkt.set_payload(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+    let mut raw_direct = [0u8; 255];
+    let n_direct = direct_pkt.write_to(&mut raw_direct).unwrap();
+    r.on_rx_frame(1_000, &raw_direct[..n_direct], 10.0, -70.0);
+
+    // Advance past 10s TTL without draining TX
+    r.poll(12_000);
+    assert_eq!(r.app.flood_expired(), 1, "stale relayed flood dropped");
+    assert!(r.app.handle_command(&mut r.ctx, 0, "stats-packets").contains("\"flood_expired\":1"));
+
+    // The direct packet is still queued and transmits normally
+    let tx = r.tx_take(12_000).expect("direct packet survives flood.ttl");
+    let parsed = Packet::parse(tx.bytes()).unwrap();
+    assert!(parsed.is_route_direct());
+    r.tx_done(12_200);
+    // Nothing else left from the expired flood (boot advert is at 16s)
+    assert!(r.tx_take(12_500).is_none());
+
+    // Verify 512-slot dedup remembers a packet even after 200 newer distinct flood packets
+    let mut old_pkt = Packet::with_type(PAYLOAD_TYPE_GRP_TXT);
+    old_pkt.set_route_type(ROUTE_TYPE_FLOOD);
+    old_pkt.set_payload(&[0x55, 0x00, 0x00, 0x00, 0x01]);
+    let n_old = old_pkt.write_to(&mut raw_flood).unwrap();
+    let before_dups = r.ctx.tables.flood_dups;
+    r.on_rx_frame(13_000, &raw_flood[..n_old], 10.0, -70.0);
+    for i in 2u32..210 {
+        let mut p = Packet::with_type(PAYLOAD_TYPE_GRP_TXT);
+        p.set_route_type(ROUTE_TYPE_FLOOD);
+        let mut pl = [0x55u8; 5];
+        pl[1..5].copy_from_slice(&i.to_le_bytes());
+        p.set_payload(&pl);
+        let n = p.write_to(&mut raw_flood).unwrap();
+        r.on_rx_frame(13_000 + i as u64, &raw_flood[..n], 10.0, -70.0);
+        // Drain outbound so queue stays free
+        while r.tx_take(14_000 + i as u64).is_some() {
+            r.tx_done(14_001 + i as u64);
+        }
+    }
+    let n_old = old_pkt.write_to(&mut raw_flood).unwrap();
+    r.on_rx_frame(15_000, &raw_flood[..n_old], 10.0, -70.0);
+    assert_eq!(r.ctx.tables.flood_dups, before_dups + 1, "512-slot seen table caught replay past 160");
+}
+
+#[test]
+fn companion_expected_ack_table_holds_more_than_eight() {
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    cmd(&mut a, &[CMD_SEND_SELF_ADVERT, 1]);
+    cmd(&mut b, &[CMD_SEND_SELF_ADVERT, 1]);
+    air.run(&mut [&mut a, &mut b], 10_000);
+    frames(&mut a);
+    frames(&mut b);
+
+    let bk = pub_key(&b);
+    let mut tags = Vec::new();
+    for i in 0..16u32 {
+        let mut f = vec![CMD_SEND_TXT_MSG, TXT_TYPE_PLAIN, 0];
+        f.extend_from_slice(&(1_700_000_000 + i).to_le_bytes());
+        f.extend_from_slice(&bk[..6]);
+        f.extend_from_slice(format!("msg-{i}").as_bytes());
+        let sent = cmd(&mut a, &f);
+        assert_eq!(sent[0][0], RESP_CODE_SENT);
+        tags.push(u32::from_le_bytes(sent[0][2..6].try_into().unwrap()));
+    }
+    air.run(&mut [&mut a, &mut b], 30_000);
+    let confirmed: Vec<u32> = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED)
+        .iter()
+        .map(|f| u32::from_le_bytes(f[1..5].try_into().unwrap()))
+        .collect();
+    assert!(confirmed.contains(&tags[0]), "first ACK was not evicted by 15 subsequent sends");
+    assert_eq!(confirmed.len(), 16, "all 16 ACKs confirmed");
+}
+
+#[test]
+fn companion_flood_guard_dedup_path_cooldown_and_path_protection() {
+    use meshcore::mcrs::{SUB_SEND_PEER_DATA, SUB_SYNC_PEER_DATA};
+    use meshcore::packet::{PAYLOAD_TYPE_ACK, ROUTE_TYPE_FLOOD};
+
+    let mut air = Air::new();
+    air.link(0, 1);
+    air.link(1, 2);
+    let mut a = companion(1, "Alice");
+    let mut r = repeater(2);
+    let mut b = companion(3, "Bob");
+    cmd(&mut a, &[CMD_SEND_SELF_ADVERT, 1]);
+    cmd(&mut b, &[CMD_SEND_SELF_ADVERT, 1]);
+    air.run(&mut [&mut a, &mut r, &mut b], 15_000);
+    frames(&mut a);
+    frames(&mut b);
+
+    // Flag is off by default, toggleable via CLI and custom_var
+    assert_eq!(a.app.handle_command(&mut a.ctx, false, "get flood.guard"), "> off");
+    assert_eq!(b.app.handle_command(&mut b.ctx, false, "set flood.guard on"), "OK");
+    assert_eq!(b.app.handle_command(&mut b.ctx, false, "get flood.guard"), "> on");
+    assert_eq!(cmd(&mut a, b"\x29flood_guard:1")[0][0], RESP_CODE_OK);
+    assert!(String::from_utf8_lossy(&cmd(&mut a, &[CMD_GET_CUSTOM_VARS])[0][1..]).contains("flood_guard:1"));
+
+    let bk = pub_key(&b);
+    let ak = pub_key(&a);
+    let build_send = |attempt: u8, ts: u32, payload: &[u8]| {
+        let mut f = vec![CMD_MCRS, SUB_SEND_PEER_DATA, attempt];
+        f.extend_from_slice(&ts.to_le_bytes());
+        f.extend_from_slice(&bk[..6]);
+        f.extend_from_slice(&0x0100u16.to_le_bytes());
+        f.extend_from_slice(payload);
+        f
+    };
+
+    // Force Alice to send two flood attempts of the SAME peer_data within 20s
+    let mut reset = vec![CMD_RESET_PATH];
+    reset.extend_from_slice(&bk);
+    cmd(&mut a, &reset);
+    frames(&mut a);
+
+    let flood_before = b.ctx.stats.n_sent_flood;
+    let direct_before = b.ctx.stats.n_sent_direct;
+    let s0 = cmd(&mut a, &build_send(0, 1_700_000_100, &[1, 2, 3, 4]));
+    let tag0 = u32::from_le_bytes(s0[0][3..7].try_into().unwrap());
+    air.run(&mut [&mut a, &mut r, &mut b], 5_000);
+    assert_eq!(b.ctx.stats.n_sent_flood, flood_before + 1, "first flood PATH+ACK goes flood");
+
+    // Reset Alice's path again and send retry attempt=1 of the same payload inside the 20s cooldown
+    cmd(&mut a, &reset);
+    frames(&mut a);
+    let s1 = cmd(&mut a, &build_send(1, 1_700_000_100, &[1, 2, 3, 4]));
+    let tag1 = u32::from_le_bytes(s1[0][3..7].try_into().unwrap());
+    air.run(&mut [&mut a, &mut r, &mut b], 5_000);
+
+    // 1. Bob did NOT send a second flood PATH+ACK (used direct reverse path instead)
+    assert_eq!(b.ctx.stats.n_sent_flood, flood_before + 1, "second flood reply suppressed by cooldown");
+    assert!(b.ctx.stats.n_sent_direct > direct_before, "cooldown reply went direct");
+
+    // 2. Alice still got ACK for attempt=1, while Bob's offline queue has ONLY ONE copy (dedup!)
+    let confirmed_tags: Vec<u32> = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED)
+        .iter()
+        .map(|f| u32::from_le_bytes(f[1..5].try_into().unwrap()))
+        .collect();
+    assert!(confirmed_tags.contains(&tag1), "retry still receives ACK");
+    assert_ne!(tag0, tag1);
+    assert_eq!(b.app.queued_peer_data(), 1, "duplicate retry not pushed twice into offline_queue");
+    let _ = cmd(&mut b, &[CMD_MCRS, SUB_SYNC_PEER_DATA]);
+    assert_eq!(b.app.queued_peer_data(), 0);
+
+    // 3. Path poisoning guard: Alice has a freshly confirmed 1-hop path to Bob.
+    // Inject a 4-hop detour PATH carrying an ACK -> Alice must keep her 1-hop path AND process the ACK.
+    let s2 = cmd(&mut a, &build_send(0, 1_700_000_101, &[9, 8, 7]));
+    let tag2 = u32::from_le_bytes(s2[0][3..7].try_into().unwrap());
+    // Clear Alice's queued TX so we inject Bob's detour PATH manually
+    let _ = a.tx_take(a.ctx.now + 5_000);
+    a.tx_done(a.ctx.now + 5_100);
+    frames(&mut a);
+
+    let secret = b.ctx.self_id.calc_shared_secret(&ak).unwrap();
+    let detour = [0x11, 0x22, 0x33, 0x44];
+    let mut path_pkt = b
+        .ctx
+        .create_path_return(a.ctx.self_id.id.hash(), &secret, 4, &detour, PAYLOAD_TYPE_ACK, &tag2.to_le_bytes())
+        .unwrap();
+    path_pkt.set_route_type(ROUTE_TYPE_FLOOD);
+    path_pkt.set_path(1, &[0x55]);
+    let mut raw = [0u8; 255];
+    let n = path_pkt.write_to(&mut raw).unwrap();
+    let now = a.ctx.now + 5_200;
+    a.on_rx_frame(now, &raw[..n], 8.0, -80.0);
+    a.poll(now + 100);
+
+    let a_ev = frames(&mut a);
+    assert!(only(&a_ev, PUSH_CODE_PATH_UPDATED).is_empty(), "fresh 1-hop path must not be overwritten by 4-hop detour");
+    let acks: Vec<u32> = only(&a_ev, PUSH_CODE_SEND_CONFIRMED)
+        .iter()
+        .map(|f| u32::from_le_bytes(f[1..5].try_into().unwrap()))
+        .collect();
+    assert!(acks.contains(&tag2), "embedded ACK is still processed even when detour path is rejected");
+
+    // Once the path ages past 180s, a longer path IS accepted (no permanent lock-in if short repeater dies)
+    let mut path_pkt2 = b
+        .ctx
+        .create_path_return(a.ctx.self_id.id.hash(), &secret, 4, &detour, 0, &[])
+        .unwrap();
+    path_pkt2.set_route_type(ROUTE_TYPE_FLOOD);
+    path_pkt2.set_path(1, &[0x66]);
+    let n2 = path_pkt2.write_to(&mut raw).unwrap();
+    let later = now + 200_000;
+    a.on_rx_frame(later, &raw[..n2], 8.0, -80.0);
+    a.poll(later + 100);
+    assert!(!only(&frames(&mut a), PUSH_CODE_PATH_UPDATED).is_empty(), "stale path can be replaced by detour");
 }

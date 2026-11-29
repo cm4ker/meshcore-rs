@@ -11,6 +11,7 @@ extern crate alloc;
 pub mod companion;
 pub mod crash;
 pub mod ds3231;
+pub mod esp_ota_trial;
 pub mod frames;
 pub mod fwtext;
 pub mod gps;
@@ -18,9 +19,11 @@ pub mod links;
 pub mod lr2021;
 pub mod noise;
 pub mod radio;
+pub mod repeater_sleep;
 pub mod sensors;
 pub mod storage;
 pub mod sx1262;
+pub mod upstream_lfs;
 
 
 // the executor's wake-up hook, which only firmware builds provide

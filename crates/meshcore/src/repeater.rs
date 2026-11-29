@@ -9,8 +9,10 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 #[cfg(feature = "net")]
 use crate::bridge::Bridge;
@@ -22,7 +24,7 @@ use crate::fwshare::{self, FwStore};
 use crate::fwstate::{self, FwState};
 use crate::gps::GpsReading;
 use crate::identity::{Identity, LocalIdentity};
-use crate::mesh::{MeshApp, MeshCtx};
+use crate::mesh::{self, Mesh, MeshApp, MeshCtx, TxBudget};
 use crate::ota::{OtaEndpoint, OtaOutcome};
 use crate::release;
 use crate::packet::*;
@@ -35,7 +37,7 @@ use crate::sensor::descriptor::Descriptor;
 use crate::timesync::TimeFetch;
 use crate::timesync::{self, TimeSync};
 use crate::util::{Fixed, atof, atoi, atoi_signed, epoch_to_datetime, from_hex, ftoa, parse_key_prefix, to_hex, truncate_str};
-use crate::{FIRMWARE_VERSION, MAX_ADVERT_DATA_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PRV_KEY_SIZE, PUB_KEY_SIZE};
+use crate::{CIPHER_BLOCK_SIZE, FIRMWARE_VERSION, MAX_ADVERT_DATA_SIZE, MAX_PACKET_PAYLOAD, MAX_PATH_SIZE, PRV_KEY_SIZE, PUB_KEY_SIZE};
 
 mod autoupdate;
 pub mod room;
@@ -53,6 +55,7 @@ pub const PERM_ACL_ADMIN: u8 = 3;
 pub const OUT_PATH_UNKNOWN: u8 = 0xFF;
 
 pub const MAX_CLIENTS: usize = 32;
+const ACL_KEY_PREFIX_SIZE: usize = 6;
 /// Leads the clients' last timestamps after the ACL records (see [`Repeater::acl_serialize`]).
 const ACL_STAMPS_MAGIC: &[u8; 2] = b"TS";
 const _: () = assert!(2 + 4 * MAX_CLIENTS < 136, "the timestamps must stay shorter than a record");
@@ -386,6 +389,8 @@ pub struct Repeater {
     pub uplink_enabled: bool,
     /// Room server state: `Some` when this node is a room server.
     room: Option<Box<room::Room>>,
+    /// The physical LoRa radio's budget, shared by the repeater and its hosted room.
+    shared_tx_budget: Option<Rc<Cell<TxBudget>>>,
     #[cfg(feature = "net")]
     bridge: Bridge,
     /// Frames for the bridge's medium, taken by the firmware.
@@ -398,6 +403,74 @@ pub struct Repeater {
     bad_logins: RateLimiter,
     /// An admin's last timestamp moved since the ACL was last saved.
     stamps_dirty: bool,
+    /// Optional overflow dedup table and stale-flood TTL state (`seen.size` > 160, `flood.ttl` > 0).
+    guard: Option<Box<FloodGuard>>,
+}
+
+struct FloodGuard {
+    extra_seen: Vec<[u8; crate::MAX_HASH_SIZE]>,
+    extra_next: usize,
+    flood_ttl_ms: u32,
+    n_flood_expired: u32,
+}
+
+impl FloodGuard {
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn resize_extra(&mut self, extra_cap: usize) {
+        let old_cap = self.extra_seen.len();
+        if extra_cap == old_cap {
+            return;
+        }
+        if extra_cap == 0 {
+            self.extra_seen.clear();
+            self.extra_next = 0;
+            return;
+        }
+        let mut next = alloc::vec![[0; crate::MAX_HASH_SIZE]; extra_cap];
+        let keep = old_cap.min(extra_cap);
+        let mut count = 0usize;
+        if old_cap > 0 {
+            let start = (self.extra_next + old_cap - keep) % old_cap;
+            for i in 0..keep {
+                let h = self.extra_seen[(start + i) % old_cap];
+                if h != [0; crate::MAX_HASH_SIZE] {
+                    next[count] = h;
+                    count += 1;
+                }
+            }
+        }
+        self.extra_seen = next;
+        self.extra_next = count % extra_cap;
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn push_extra(&mut self, h: [u8; crate::MAX_HASH_SIZE]) {
+        if !self.extra_seen.is_empty() {
+            let len = self.extra_seen.len();
+            self.extra_seen[self.extra_next] = h;
+            self.extra_next = (self.extra_next + 1) % len;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn contains_extra(&self, h: &[u8; crate::MAX_HASH_SIZE]) -> bool {
+        !self.extra_seen.is_empty() && self.extra_seen.contains(h)
+    }
+}
+
+impl Mesh<Repeater> {
+    /// Attach a hosted room to the repeater's physical radio after both nodes have begun.
+    pub fn share_tx_budget_with_room(&mut self, room: &mut Self) {
+        let budget = self.app.shared_tx_budget.get_or_insert_with(|| Rc::new(Cell::new(self.ctx.tx_budget)));
+        room.ctx.tx_budget = budget.get();
+        room.app.shared_tx_budget = Some(budget.clone());
+    }
 }
 
 fn read_u32(b: &[u8], at: usize) -> u32 {
@@ -472,6 +545,7 @@ impl Repeater {
             #[cfg(feature = "net")]
             uplink_enabled: false,
             room: None,
+            shared_tx_budget: None,
             #[cfg(feature = "net")]
             bridge,
             #[cfg(feature = "net")]
@@ -480,6 +554,7 @@ impl Repeater {
             wifi_ota_key: String::new(),
             bad_logins: RateLimiter::new(BAD_LOGINS_MAX, BAD_LOGINS_SECS),
             stamps_dirty: false,
+            guard: None,
         }
     }
 
@@ -516,8 +591,68 @@ impl Repeater {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn guard_mut(&mut self) -> &mut FloodGuard {
+        self.guard.get_or_insert_with(|| {
+            Box::new(FloodGuard { extra_seen: Vec::new(), extra_next: 0, flood_ttl_ms: 0, n_flood_expired: 0 })
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    pub fn set_seen_capacity(&mut self, cap: usize) {
+        let extra = cap.clamp(crate::tables::MAX_PACKET_HASHES, crate::tables::MAX_SEEN_CAPACITY)
+            - crate::tables::MAX_PACKET_HASHES;
+        if extra == 0 {
+            if let Some(g) = &mut self.guard {
+                g.resize_extra(0);
+            }
+        } else {
+            self.guard_mut().resize_extra(extra);
+        }
+    }
+
+    pub fn seen_capacity(&self) -> usize {
+        crate::tables::MAX_PACKET_HASHES + self.guard.as_ref().map_or(0, |g| g.extra_seen.len())
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    pub fn set_flood_ttl_secs(&mut self, secs: u8) {
+        if secs == 0 {
+            if let Some(g) = &mut self.guard {
+                g.flood_ttl_ms = 0;
+            }
+        } else {
+            self.guard_mut().flood_ttl_ms = secs as u32 * 1000;
+        }
+    }
+
+    pub fn flood_expired(&self) -> u32 {
+        self.guard.as_ref().map_or(0, |g| g.n_flood_expired)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn apply_flood_prefs(&mut self) {
+        if self.room.is_none() {
+            if self.prefs.seen_size as usize > crate::tables::MAX_PACKET_HASHES {
+                self.set_seen_capacity(self.prefs.seen_size as usize);
+            }
+            if self.prefs.flood_ttl > 0 {
+                self.set_flood_ttl_secs(self.prefs.flood_ttl);
+            }
+        }
+    }
+
     /// Arm timers and queue the boot advert (call once after `Mesh::begin`).
     pub fn start(&mut self, ctx: &mut MeshCtx) {
+        self.apply_flood_prefs();
         self.update_advert_timer(ctx);
         self.update_flood_advert_timer(ctx);
         self.send_self_advertisement(ctx, BOOT_ADVERT_DELAY, false);
@@ -1005,7 +1140,43 @@ impl Repeater {
 
     // ------------------------------------------------------------- requests
 
-    fn handle_request(&mut self, ctx: &mut MeshCtx, client_idx: usize, sender_timestamp: u32, payload: &[u8]) -> Vec<u8> {
+    /// Append only complete ACL rows that fit the selected reply and the companion link.
+    fn append_access_list(&self, pkt: &Packet, offset: Option<usize>, reply: &mut Vec<u8>) {
+        use crate::companion::{BINARY_RESPONSE_HEADER, MAX_FRAME_SIZE};
+        use crate::mcrs::SUB_ACL_PAGE;
+
+        let limit = if pkt.is_route_flood() {
+            let Some(limit) = MeshCtx::path_return_extra_limit(pkt.path_len) else {
+                reply.clear();
+                return;
+            };
+            limit
+        } else {
+            // The companion forwards the whole decrypted datagram, including AES padding.
+            let push_limit = (MAX_FRAME_SIZE - BINARY_RESPONSE_HEADER.len()) / CIPHER_BLOCK_SIZE * CIPHER_BLOCK_SIZE;
+            mesh::MAX_DATAGRAM_DATA.min(push_limit)
+        };
+
+        let room = self.room.is_some();
+        let entries = self.acl.iter().filter(|c| c.permissions != 0 && (!room || c.is_admin()));
+        let start = offset.unwrap_or(0);
+        const ROW_SIZE: usize = ACL_KEY_PREFIX_SIZE + 1;
+        let page_header_size = if offset.is_some() { 3 } else { 0 };
+        let capacity = limit.saturating_sub(reply.len() + page_header_size) / ROW_SIZE;
+        if offset.is_some() {
+            let total = entries.clone().count();
+            let returned = total.saturating_sub(start).min(capacity);
+            reply.extend_from_slice(&[SUB_ACL_PAGE, total as u8, returned as u8]);
+        }
+        for client in entries.skip(start).take(capacity) {
+            reply.extend_from_slice(&client.id.pub_key[..ACL_KEY_PREFIX_SIZE]);
+            reply.push(client.permissions);
+        }
+    }
+
+    fn handle_request(
+        &mut self, ctx: &mut MeshCtx, pkt: &Packet, client_idx: usize, sender_timestamp: u32, payload: &[u8],
+    ) -> Vec<u8> {
         let mut r = Vec::with_capacity(MAX_PACKET_PAYLOAD);
         r.extend_from_slice(&sender_timestamp.to_le_bytes()); // reflected back like a tag
         let at = |i: usize| payload.get(i).copied().unwrap_or(0);
@@ -1066,20 +1237,8 @@ impl Repeater {
                     r.extend_from_slice(&((t * 10.0) as i16).to_be_bytes());
                 }
             }
-            REQ_TYPE_GET_ACCESS_LIST if self.acl[client_idx].is_admin() => {
-                if at(1) == 0 && at(2) == 0 {
-                    // a room server lists its admins only
-                    let room = self.room.is_some();
-                    for c in self.acl.iter().filter(|c| c.permissions != 0 && (!room || c.is_admin())) {
-                        if r.len() + 7 > MAX_PACKET_PAYLOAD - 4 {
-                            break;
-                        }
-                        r.extend_from_slice(&c.id.pub_key[..6]);
-                        r.push(c.permissions);
-                    }
-                } else {
-                    r.clear();
-                }
+            REQ_TYPE_GET_ACCESS_LIST if self.acl[client_idx].is_admin() && at(1) == 0 && at(2) == 0 => {
+                self.append_access_list(pkt, None, &mut r);
             }
             REQ_TYPE_GET_NEIGHBOURS | REQ_TYPE_GET_OWNER_INFO if self.room.is_some() => r.clear(),
             REQ_TYPE_GET_NEIGHBOURS if at(1) == 0 => {
@@ -1118,6 +1277,9 @@ impl Repeater {
             }
             REQ_TYPE_MCRS => match payload.get(1).copied() {
                 Some(crate::mcrs::SUB_INFO) => r.extend_from_slice(&self.mcrs_info().encode()),
+                Some(crate::mcrs::SUB_ACL_PAGE) if self.acl[client_idx].is_admin() => {
+                    self.append_access_list(pkt, Some(at(2) as usize), &mut r);
+                }
                 _ => r.clear(),
             },
             _ => r.clear(), // unknown command
@@ -1159,6 +1321,46 @@ const MAX_LOOP_MODERATE: [u8; 4] = [0, 2, 1, 1];
 const MAX_LOOP_STRICT: [u8; 4] = [0, 1, 1, 1];
 
 impl MeshApp for Repeater {
+    const HAS_EXTRA_SEEN: bool = true;
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn extra_was_seen(&mut self, ctx: &mut MeshCtx, pkt: &Packet) -> bool {
+        if let Some(g) = &self.guard
+            && g.contains_extra(&pkt.calculate_hash())
+        {
+            if pkt.is_route_direct() {
+                ctx.tables.direct_dups += 1;
+            } else {
+                ctx.tables.flood_dups += 1;
+            }
+            return true;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn extra_mark_seen(&mut self, evicted: [u8; crate::MAX_HASH_SIZE]) {
+        if let Some(g) = &mut self.guard {
+            g.push_extra(evicted);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn purge_expired_floods(&mut self, ctx: &mut MeshCtx) {
+        if let Some(g) = &mut self.guard
+            && g.flood_ttl_ms > 0
+        {
+            let dropped = ctx.purge_stale_floods(g.flood_ttl_ms as u64);
+            g.n_flood_expired = g.n_flood_expired.saturating_add(dropped);
+        }
+    }
+
     fn on_recv_packet_pre(&mut self, _ctx: &mut MeshCtx, pkt: &Packet) {
         self.recv_region = match pkt.route_type() {
             ROUTE_TYPE_TRANSPORT_FLOOD => self.regions.find_match(pkt, REGION_DENY_FLOOD).map(|r| r.id),
@@ -1210,7 +1412,11 @@ impl MeshApp for Repeater {
     }
 
     fn airtime_budget_factor(&self) -> f32 {
-        self.prefs.airtime_factor
+        self.hosted_tx_budget_factor().unwrap_or(self.prefs.airtime_factor)
+    }
+
+    fn shared_tx_budget(&self) -> Option<&Cell<TxBudget>> {
+        self.shared_tx_budget.as_deref()
     }
 
     fn calc_rx_delay(&self, score: f32, air_time: u32) -> i32 {
@@ -1380,7 +1586,7 @@ impl MeshApp for Repeater {
             if timestamp <= self.acl[i].last_timestamp {
                 return; // replay
             }
-            let reply = self.handle_request(ctx, i, timestamp, &data[4..]);
+            let reply = self.handle_request(ctx, pkt, i, timestamp, &data[4..]);
             if reply.is_empty() {
                 return;
             }
@@ -1881,6 +2087,9 @@ impl Repeater {
         }
         if cmd.starts_with("clear stats") {
             ctx.reset_stats();
+            if let Some(g) = &mut self.guard {
+                g.n_flood_expired = 0;
+            }
             return "(OK - stats reset)".into();
         }
         #[cfg(feature = "net")]
@@ -2006,8 +2215,8 @@ impl Repeater {
         if serial && (cmd == "stats-packets" || cmd.starts_with("stats-packets ")) {
             let s = &ctx.stats;
             return format!(
-                "{{\"recv\":{},\"sent\":{},\"flood_tx\":{},\"direct_tx\":{},\"flood_rx\":{},\"direct_rx\":{},\"recv_errors\":{}}}",
-                s.n_packets_recv, s.n_packets_sent, s.n_sent_flood, s.n_sent_direct, s.n_recv_flood, s.n_recv_direct, s.n_recv_errors
+                "{{\"recv\":{},\"sent\":{},\"flood_tx\":{},\"direct_tx\":{},\"flood_rx\":{},\"direct_rx\":{},\"recv_errors\":{},\"flood_expired\":{}}}",
+                s.n_packets_recv, s.n_packets_sent, s.n_sent_flood, s.n_sent_direct, s.n_recv_flood, s.n_recv_direct, s.n_recv_errors, self.flood_expired()
             );
         }
         if serial && (cmd == "stats-radio" || cmd.starts_with("stats-radio ")) {
@@ -2105,8 +2314,14 @@ impl Repeater {
         }
     }
 
+    fn hosted_tx_budget_factor(&self) -> Option<f32> {
+        self.room.as_ref()?;
+        self.shared_tx_budget.as_ref().map(|budget| budget.get().airtime_factor())
+    }
+
     /// `CommonRadioPrefs::handleCommand`.
     fn handle_radio_command(&mut self, cmd: &str) -> Option<String> {
+        let hosted_factor = self.hosted_tx_budget_factor();
         let p = &mut self.prefs;
         let r: String = if cmd == "get radio" {
             format!("> {},{},{},{}", ftoa(p.radio.freq_mhz as f64, 3), ftoa(p.radio.bw_khz as f64, 3), p.radio.sf, p.radio.cr)
@@ -2128,8 +2343,10 @@ impl Repeater {
             }
         } else if cmd == "get freq" {
             format!("> {}", ftoa(p.radio.freq_mhz as f64, 3))
+        } else if hosted_factor.is_some() && (cmd.starts_with("set af ") || cmd.starts_with("set dutycycle ")) {
+            "ERROR: set the duty cycle on the host repeater".into()
         } else if cmd == "get af" {
-            format!("> {}", ftoa(p.airtime_factor as f64, 3))
+            format!("> {}", ftoa(hosted_factor.unwrap_or(p.airtime_factor) as f64, 3))
         } else if let Some(v) = cmd.strip_prefix("set af ") {
             let af = atof(v) as f32;
             if v.trim().is_empty() || !(0.0..=9.0).contains(&af) {
@@ -2140,7 +2357,8 @@ impl Repeater {
                 "OK".into()
             }
         } else if cmd == "get dutycycle" {
-            format!("> {}%", Fixed((100.0 / (p.airtime_factor + 1.0)) as f64, 1))
+            let factor = hosted_factor.unwrap_or(p.airtime_factor);
+            format!("> {}%", Fixed((100.0 / (factor + 1.0)) as f64, 1))
         } else if let Some(v) = cmd.strip_prefix("set dutycycle ") {
             let dc = atof(v) as f32;
             if !(1.0..=100.0).contains(&dc) {
@@ -2299,6 +2517,10 @@ impl Repeater {
             if p.fw_source.is_empty() { "> auto".into() } else { format!("> {}", self.fw_source_label()) }
         } else if cfg.starts_with("dyncr") {
             format!("> {}", onoff(p.dynamic_cr))
+        } else if cfg.starts_with("seen.size") && self.room.is_none() {
+            format!("> {}", p.seen_size)
+        } else if cfg.starts_with("flood.ttl") && self.room.is_none() {
+            format!("> {}", p.flood_ttl)
         } else if cfg.starts_with("room") && self.room.is_none() {
             format!("> {}", onoff(p.room))
         } else if cfg.starts_with("allow.read.only") {
@@ -2446,6 +2668,38 @@ impl Repeater {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn set_seen_size(&mut self, v: &str) -> String {
+        let v = v.trim();
+        let n = if v == "default" { crate::tables::MAX_PACKET_HASHES as u32 } else { atoi(v) };
+        if (crate::tables::MAX_PACKET_HASHES as u32..=crate::tables::MAX_SEEN_CAPACITY as u32).contains(&n) {
+            self.prefs.seen_size = n as u16;
+            self.set_seen_capacity(n as usize);
+            self.save_prefs();
+            format!("OK - seen table size {n}")
+        } else {
+            format!("Error: range is {}-{}", crate::tables::MAX_PACKET_HASHES, crate::tables::MAX_SEEN_CAPACITY)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn set_flood_ttl(&mut self, v: &str) -> String {
+        let v = v.trim();
+        let secs = if v == "off" { 0 } else { atoi(v) };
+        if secs == 0 || (5..=60).contains(&secs) {
+            self.prefs.flood_ttl = secs as u8;
+            self.set_flood_ttl_secs(secs as u8);
+            self.save_prefs();
+            if secs == 0 { "OK - flood ttl off".into() } else { format!("OK - flood ttl {secs}s") }
+        } else {
+            "Error: 0 (off) or 5-60 seconds".into()
+        }
+    }
+
     fn handle_set(&mut self, ctx: &mut MeshCtx, serial: bool, cfg: &str) -> String {
         #[cfg(feature = "net")]
         if let Some(r) = self.handle_set_network(cfg) {
@@ -2557,6 +2811,14 @@ impl Repeater {
             self.prefs.dynamic_cr = v.starts_with("on");
             self.save_prefs();
             format!("OK - dynamic coding rate {}", if self.prefs.dynamic_cr { "on" } else { "off" })
+        } else if let Some(v) = cfg.strip_prefix("seen.size ")
+            && self.room.is_none()
+        {
+            self.set_seen_size(v)
+        } else if let Some(v) = cfg.strip_prefix("flood.ttl ")
+            && self.room.is_none()
+        {
+            self.set_flood_ttl(v)
         } else if let Some(v) = cfg.strip_prefix("allow.read.only ") {
             self.prefs.allow_read_only = v.starts_with("on");
             self.save_prefs();
@@ -3051,7 +3313,7 @@ impl Repeater {
     /// `meshcore-rs` protocol version, build identity and hardware capabilities (`REQ_TYPE_MCRS` `SUB_INFO`).
     pub fn mcrs_info(&self) -> crate::mcrs::McrsInfo {
         use crate::mcrs::cap;
-        let mut caps = cap::TIMESYNC;
+        let mut caps = cap::TIMESYNC | cap::ACL_PAGES;
         if self.board.has_screen {
             caps |= cap::SCREEN;
         }

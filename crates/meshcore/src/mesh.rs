@@ -13,6 +13,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use crate::crypto::{self, Secret};
 use crate::identity::{Identity, LocalIdentity};
@@ -36,7 +37,8 @@ const MIN_TX_BUDGET_RESERVE_MS: u32 = 100;
 const MIN_TX_BUDGET_AIRTIME_DIV: u32 = 2;
 const DUTY_CYCLE_WINDOW_MS: u32 = 3_600_000;
 const CAD_FAIL_MAX_DURATION_MS: u64 = 4000;
-const MAX_COMBINED_PATH: usize = MAX_PACKET_PAYLOAD - 2 - CIPHER_BLOCK_SIZE;
+pub(crate) const MAX_DATAGRAM_DATA: usize = MAX_PACKET_PAYLOAD - CIPHER_MAC_SIZE - (CIPHER_BLOCK_SIZE - 1);
+const MAX_PATH_RETURN_EXTRA: usize = MAX_PACKET_PAYLOAD - 2 - CIPHER_BLOCK_SIZE - 5;
 
 /// Pool sizes (upstream uses one pool of 32 shared packets).
 const OUTBOUND_CAPACITY: usize = 32;
@@ -64,6 +66,7 @@ pub struct Stats {
     pub n_packets_recv: u32,
     pub n_packets_sent: u32,
     pub n_recv_errors: u32,
+    /// Measured completed TX time plus estimated airtime for failed attempts.
     pub total_air_time_ms: u64,
     pub rx_air_time_ms: u64,
     pub err_flags: u16,
@@ -94,6 +97,68 @@ struct InFlight {
     /// The packet on the air, for the app's TX hook.
     pkt: Box<Packet>,
     len: usize,
+    airtime_ms: u32,
+}
+
+/// TX credit for one physical radio. A frame may overdraw it; refill pays that debt first.
+#[derive(Clone, Copy)]
+pub struct TxBudget {
+    balance_ms: i64,
+    updated_at: u64,
+    airtime_factor: f32,
+    in_flight: bool,
+}
+
+impl TxBudget {
+    fn empty() -> Self {
+        Self { balance_ms: 0, updated_at: 0, airtime_factor: 1.0, in_flight: false }
+    }
+
+    pub(crate) fn airtime_factor(self) -> f32 {
+        self.airtime_factor
+    }
+
+    fn duty_cycle(self) -> f32 {
+        1.0 / (1.0 + self.airtime_factor)
+    }
+
+    fn capacity(self) -> u32 {
+        (DUTY_CYCLE_WINDOW_MS as f32 * self.duty_cycle()) as u32
+    }
+
+    fn refill(&mut self, now: u64) {
+        let elapsed = now.saturating_sub(self.updated_at);
+        let refill = (elapsed as f32 * self.duty_cycle()) as u32;
+        if refill > 0 {
+            self.balance_ms = (self.balance_ms + i64::from(refill)).min(i64::from(self.capacity()));
+            self.updated_at = now;
+        }
+    }
+
+    fn set_factor(&mut self, now: u64, airtime_factor: f32) {
+        if self.airtime_factor != airtime_factor {
+            self.refill(now);
+            self.airtime_factor = airtime_factor;
+            self.balance_ms = self.balance_ms.min(i64::from(self.capacity()));
+            self.updated_at = self.updated_at.max(now);
+        }
+    }
+
+    fn minimum_credit(self, radio: RadioParams) -> i64 {
+        i64::from((radio.est_airtime_ms(MAX_TRANS_UNIT) / MIN_TX_BUDGET_AIRTIME_DIV)
+            .max(MIN_TX_BUDGET_RESERVE_MS)
+            .min(self.capacity()))
+    }
+
+    fn ready_at(self, radio: RadioParams) -> u64 {
+        let missing = (self.minimum_credit(radio) - self.balance_ms).max(0);
+        if missing == 0 {
+            return self.updated_at;
+        }
+        let wait = missing as f32 / self.duty_cycle();
+        let whole = wait as u64;
+        self.updated_at.saturating_add(whole).saturating_add(u64::from((whole as f32) < wait))
+    }
 }
 
 /// Everything except the application: shared state the app hooks may use.
@@ -108,17 +173,30 @@ pub struct MeshCtx {
     pub stats: Stats,
     outbound: PacketQueue,
     inbound: PacketQueue,
-    tx_budget_ms: u32,
-    last_budget_update: u64,
+    pub(crate) tx_budget: TxBudget,
     next_tx_time: u64,
     cad_busy_start: Option<u64>,
     in_flight: Option<InFlight>,
-    airtime_factor: f32,
 }
 
 /// Application layer hooks (the virtual methods of upstream `Mesh`).
 #[allow(unused_variables)]
 pub trait MeshApp {
+    /// Set to `true` on apps that may extend [`SeenTable`] beyond 160 slots (repeaters).
+    /// Keeping this `false` on companions compiles out all overflow hooks at zero cost.
+    const HAS_EXTRA_SEEN: bool = false;
+
+    /// Extra duplicate check beyond the primary 160-slot [`SeenTable`].
+    fn extra_was_seen(&mut self, ctx: &mut MeshCtx, pkt: &Packet) -> bool {
+        false
+    }
+
+    /// Record a hash evicted from the primary [`SeenTable`] when an overflow table is active.
+    fn extra_mark_seen(&mut self, evicted: [u8; crate::MAX_HASH_SIZE]) {}
+
+    /// Drop stale queued relayed flood packets before polling / transmitting.
+    fn purge_expired_floods(&mut self, ctx: &mut MeshCtx) {}
+
     /// Called for every received packet before routing (upstream `MyMesh::onRecvPacket` prologue).
     fn on_recv_packet_pre(&mut self, ctx: &mut MeshCtx, pkt: &Packet) {}
 
@@ -147,6 +225,11 @@ pub trait MeshApp {
 
     fn airtime_budget_factor(&self) -> f32 {
         1.0
+    }
+
+    /// The physical radio's budget, when more than one app uses that radio.
+    fn shared_tx_budget(&self) -> Option<&Cell<TxBudget>> {
+        None
     }
 
     /// Delay before processing a received flood packet, from its reception score.
@@ -250,13 +333,18 @@ impl MeshCtx {
             stats: Stats::default(),
             outbound: PacketQueue::new(OUTBOUND_CAPACITY),
             inbound: PacketQueue::new(INBOUND_CAPACITY),
-            tx_budget_ms: 0,
-            last_budget_update: 0,
+            tx_budget: TxBudget::empty(),
             next_tx_time: 0,
             cad_busy_start: None,
             in_flight: None,
-            airtime_factor: 1.0,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    pub(crate) fn purge_stale_floods(&mut self, ttl_ms: u64) -> u32 {
+        self.outbound.purge_stale_floods(self.now, ttl_ms)
     }
 
     pub fn current_time(&self) -> u32 {
@@ -287,18 +375,15 @@ impl MeshCtx {
         self.outbound.iter()
     }
 
+    /// Credit as of this node's most recent call into the mesh.
     pub fn remaining_tx_budget_ms(&self) -> u32 {
-        self.tx_budget_ms
+        self.tx_budget.balance_ms.max(0) as u32
     }
 
     pub fn reset_stats(&mut self) {
         let floor = self.stats.noise_floor;
         self.stats = Stats { noise_floor: floor, ..Stats::default() };
         self.tables.reset_stats();
-    }
-
-    fn duty_cycle(&self) -> f32 {
-        1.0 / (1.0 + self.airtime_factor)
     }
 
     // ---------------------------------------------------------------- sending
@@ -411,7 +496,7 @@ impl MeshCtx {
         if !matches!(payload_type, PAYLOAD_TYPE_TXT_MSG | PAYLOAD_TYPE_REQ | PAYLOAD_TYPE_RESPONSE) {
             return None;
         }
-        if data.len() + CIPHER_MAC_SIZE + CIPHER_BLOCK_SIZE - 1 > MAX_PACKET_PAYLOAD {
+        if data.len() > MAX_DATAGRAM_DATA {
             return None;
         }
         let mut pkt = Box::new(Packet::with_type(payload_type));
@@ -450,12 +535,17 @@ impl MeshCtx {
         Some(pkt)
     }
 
+    /// Space for the response attached to a returned path, before encryption.
+    pub(crate) fn path_return_extra_limit(path_len: u8) -> Option<usize> {
+        MAX_PATH_RETURN_EXTRA.checked_sub(Packet::path_bytes_for(path_len))
+    }
+
     /// PATH payload returning `path` to `dest_hash`, optionally carrying an extra payload.
     pub fn create_path_return(
         &mut self, dest_hash: u8, secret: &Secret, path_len: u8, path: &[u8], extra_type: u8, extra: &[u8],
     ) -> Option<Box<Packet>> {
         let path_bytes = Packet::path_bytes_for(path_len);
-        if path_bytes + extra.len() + 5 > MAX_COMBINED_PATH || path_bytes > path.len() {
+        if extra.len() > Self::path_return_extra_limit(path_len)? || path_bytes > path.len() {
             return None;
         }
         let mut pkt = Box::new(Packet::with_type(PAYLOAD_TYPE_PATH));
@@ -519,18 +609,6 @@ impl MeshCtx {
         pkt.set_payload(data).then_some(pkt)
     }
 
-    // ------------------------------------------------------------ TX budget
-
-    fn update_tx_budget(&mut self) {
-        let elapsed = self.now.saturating_sub(self.last_budget_update);
-        let dc = self.duty_cycle();
-        let max_budget = (DUTY_CYCLE_WINDOW_MS as f32 * dc) as u32;
-        let refill = (elapsed as f32 * dc) as u32;
-        if refill > 0 {
-            self.tx_budget_ms = self.tx_budget_ms.saturating_add(refill).min(max_budget);
-            self.last_budget_update = self.now;
-        }
-    }
 }
 
 /// The routing node: core context plus application.
@@ -546,15 +624,42 @@ impl<A: MeshApp> Mesh<A> {
 
     pub fn begin(&mut self, now: u64) {
         self.ctx.now = now;
-        self.ctx.airtime_factor = self.app.airtime_budget_factor();
-        self.ctx.tx_budget_ms = (DUTY_CYCLE_WINDOW_MS as f32 * self.ctx.duty_cycle()) as u32;
-        self.ctx.last_budget_update = now;
+        self.ctx.tx_budget = if let Some(shared) = self.app.shared_tx_budget() {
+            shared.get()
+        } else {
+            let mut budget = TxBudget { updated_at: now, airtime_factor: self.app.airtime_budget_factor(), ..TxBudget::empty() };
+            budget.balance_ms = i64::from(budget.capacity());
+            budget
+        };
         self.ctx.next_tx_time = now;
     }
 
     fn enter(&mut self, now: u64) {
         self.ctx.now = now;
-        self.ctx.airtime_factor = self.app.airtime_budget_factor();
+        let mut budget = self.tx_budget();
+        budget.set_factor(now, self.app.airtime_budget_factor());
+        self.set_tx_budget(budget);
+    }
+
+    fn tx_budget(&self) -> TxBudget {
+        self.app.shared_tx_budget().map_or(self.ctx.tx_budget, Cell::get)
+    }
+
+    fn set_tx_budget(&mut self, budget: TxBudget) {
+        self.ctx.tx_budget = budget;
+        if let Some(shared) = self.app.shared_tx_budget() {
+            shared.set(budget);
+        }
+    }
+
+    fn charge_tx(&mut self, now: u64, airtime_ms: u32) {
+        let mut budget = self.ctx.tx_budget;
+        budget.refill(now);
+        budget.balance_ms -= i64::from(airtime_ms);
+        budget.in_flight = false;
+        self.set_tx_budget(budget);
+        self.ctx.stats.total_air_time_ms += u64::from(airtime_ms);
+        self.ctx.next_tx_time = now;
     }
 
     // -------------------------------------------------------------- receive
@@ -603,6 +708,7 @@ impl<A: MeshApp> Mesh<A> {
     /// Periodic processing: delayed inbound packets and app timers.
     pub fn poll(&mut self, now: u64) {
         self.enter(now);
+        self.app.purge_expired_floods(&mut self.ctx);
         while let Some(pkt) = self.ctx.inbound.get(now) {
             self.process_recv_packet(pkt);
         }
@@ -620,7 +726,9 @@ impl<A: MeshApp> Mesh<A> {
     /// The earliest scheduled event (a queued packet, an app timer), without the once-a-second
     /// poll of [`Self::next_wakeup`]: how long a sleeping board may stay asleep.
     pub fn next_deadline(&self) -> Option<u64> {
-        let outbound = self.ctx.outbound.next_due().map(|d| d.max(self.ctx.next_tx_time));
+        let outbound = self.ctx.outbound.next_due().map(|d| {
+            d.max(self.ctx.next_tx_time).max(self.tx_budget().ready_at(self.ctx.radio))
+        });
         [self.ctx.inbound.next_due(), outbound, self.app.next_timer()].into_iter().flatten().min()
     }
 
@@ -634,6 +742,30 @@ impl<A: MeshApp> Mesh<A> {
                 }
             }
         }
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn was_seen_with_extra(ctx: &mut MeshCtx, app: &mut A, pkt: &Packet) -> bool {
+        ctx.tables.was_seen(pkt) || app.extra_was_seen(ctx, pkt)
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn mark_seen_with_extra(ctx: &mut MeshCtx, app: &mut A, pkt: &Packet) {
+        if let Some(evicted) = ctx.tables.mark_seen_evict(pkt) {
+            app.extra_mark_seen(evicted);
+        }
+    }
+
+    #[inline(always)]
+    fn was_seen(ctx: &mut MeshCtx, app: &mut A, pkt: &Packet) -> bool {
+        if A::HAS_EXTRA_SEEN { Self::was_seen_with_extra(ctx, app, pkt) } else { ctx.tables.was_seen(pkt) }
+    }
+
+    #[inline(always)]
+    fn mark_seen(ctx: &mut MeshCtx, app: &mut A, pkt: &Packet) {
+        if A::HAS_EXTRA_SEEN { Self::mark_seen_with_extra(ctx, app, pkt) } else { ctx.tables.mark_seen(pkt) }
     }
 
     /// `Mesh::onRecvPacket`: decide to discard, consume or forward.
@@ -659,8 +791,8 @@ impl<A: MeshApp> Mesh<A> {
                     let start = 9 + offset;
                     let matches = start + hash_len <= pkt.payload_len
                         && ctx.self_id.id.is_hash_match(&pkt.payload[start..start + hash_len]);
-                    if matches && app.allow_packet_forward(ctx, pkt) && !ctx.tables.was_seen(pkt) {
-                        ctx.tables.mark_seen(pkt);
+                    if matches && app.allow_packet_forward(ctx, pkt) && !Self::was_seen(ctx, app, pkt) {
+                        Self::mark_seen(ctx, app, pkt);
                         pkt.path[pkt.path_len as usize] = pkt.snr as u8; // append SNR, not hash
                         pkt.path_len += 1;
                         let d = app.direct_retransmit_delay(ctx, pkt);
@@ -697,15 +829,15 @@ impl<A: MeshApp> Mesh<A> {
                     Self::forward_multipart_direct(ctx, app, pkt, d);
                     return Action::Release;
                 } else if pkt.payload_type() == PAYLOAD_TYPE_ACK {
-                    if !ctx.tables.was_seen(pkt) {
-                        ctx.tables.mark_seen(pkt);
+                    if !Self::was_seen(ctx, app, pkt) {
+                        Self::mark_seen(ctx, app, pkt);
                         remove_self_from_path(pkt);
                         Self::route_direct_recv_acks(ctx, app, pkt, d);
                     }
                     return Action::Release;
                 }
-                if !ctx.tables.was_seen(pkt) {
-                    ctx.tables.mark_seen(pkt);
+                if !Self::was_seen(ctx, app, pkt) {
+                    Self::mark_seen(ctx, app, pkt);
                     remove_self_from_path(pkt);
                     return Action::Retransmit { priority: 0, delay_ms: d }; // routed traffic is highest priority
                 }
@@ -720,8 +852,8 @@ impl<A: MeshApp> Mesh<A> {
         let mut action = Action::Release;
         match pkt.payload_type() {
             PAYLOAD_TYPE_ACK => {
-                if pkt.payload_len >= 4 && !ctx.tables.was_seen(pkt) {
-                    ctx.tables.mark_seen(pkt);
+                if pkt.payload_len >= 4 && !Self::was_seen(ctx, app, pkt) {
+                    Self::mark_seen(ctx, app, pkt);
                     let crc = read_u32(&pkt.payload, 0);
                     if app.on_ack_recv(ctx, pkt, crc) {
                         pkt.mark_do_not_retransmit();
@@ -730,8 +862,8 @@ impl<A: MeshApp> Mesh<A> {
                 }
             }
             PAYLOAD_TYPE_PATH | PAYLOAD_TYPE_REQ | PAYLOAD_TYPE_RESPONSE | PAYLOAD_TYPE_TXT_MSG => {
-                if 2 + CIPHER_MAC_SIZE < pkt.payload_len && !ctx.tables.was_seen(pkt) {
-                    ctx.tables.mark_seen(pkt);
+                if 2 + CIPHER_MAC_SIZE < pkt.payload_len && !Self::was_seen(ctx, app, pkt) {
+                    Self::mark_seen(ctx, app, pkt);
                     let dest_hash = pkt.payload[0];
                     let src_hash = pkt.payload[1];
                     if ctx.self_id.id.is_hash_match_v1(dest_hash) {
@@ -745,8 +877,8 @@ impl<A: MeshApp> Mesh<A> {
             }
             PAYLOAD_TYPE_ANON_REQ => {
                 let i = 1 + PUB_KEY_SIZE;
-                if i + 2 < pkt.payload_len && !ctx.tables.was_seen(pkt) {
-                    ctx.tables.mark_seen(pkt);
+                if i + 2 < pkt.payload_len && !Self::was_seen(ctx, app, pkt) {
+                    Self::mark_seen(ctx, app, pkt);
                     if ctx.self_id.id.is_hash_match_v1(pkt.payload[0]) {
                         let sender = Identity::from_slice(&pkt.payload[1..i]).unwrap();
                         if let Some(secret) = ctx.self_id.calc_shared_secret(&sender.pub_key) {
@@ -763,8 +895,8 @@ impl<A: MeshApp> Mesh<A> {
                 }
             }
             PAYLOAD_TYPE_GRP_DATA | PAYLOAD_TYPE_GRP_TXT => {
-                if 1 + 2 < pkt.payload_len && !ctx.tables.was_seen(pkt) {
-                    ctx.tables.mark_seen(pkt);
+                if 1 + 2 < pkt.payload_len && !Self::was_seen(ctx, app, pkt) {
+                    Self::mark_seen(ctx, app, pkt);
                     let channels = app.search_channels_by_hash(ctx, pkt.payload[0]);
                     for ch in channels.iter().take(4) {
                         let mut data = [0u8; MAX_PACKET_PAYLOAD];
@@ -783,8 +915,8 @@ impl<A: MeshApp> Mesh<A> {
                     let id = Identity::from_slice(&pkt.payload[..PUB_KEY_SIZE]).unwrap();
                     if id.pub_key == *ctx.self_id.pub_key() {
                         // our own advert echoed back
-                    } else if !ctx.tables.was_seen(pkt) {
-                        ctx.tables.mark_seen(pkt);
+                    } else if !Self::was_seen(ctx, app, pkt) {
+                        Self::mark_seen(ctx, app, pkt);
                         let ts = read_u32(&pkt.payload, PUB_KEY_SIZE);
                         let sig: [u8; SIGNATURE_SIZE] = pkt.payload[PUB_KEY_SIZE + 4..i].try_into().unwrap();
                         let app_len = (pkt.payload_len - i).min(MAX_ADVERT_DATA_SIZE);
@@ -802,16 +934,16 @@ impl<A: MeshApp> Mesh<A> {
                 }
             }
             PAYLOAD_TYPE_RAW_CUSTOM => {
-                if pkt.is_route_direct() && !ctx.tables.was_seen(pkt) {
-                    ctx.tables.mark_seen(pkt);
+                if pkt.is_route_direct() && !Self::was_seen(ctx, app, pkt) {
+                    Self::mark_seen(ctx, app, pkt);
                     app.on_raw_data_recv(ctx, pkt); // not flood-routed (yet)
                 }
             }
             PAYLOAD_TYPE_MULTIPART
                 if pkt.payload_len >= 5 && pkt.payload[0] & 0x0F == PAYLOAD_TYPE_ACK => {
                     let tmp = multipart_inner(pkt);
-                    if !ctx.tables.was_seen(&tmp) {
-                        ctx.tables.mark_seen(&tmp);
+                    if !Self::was_seen(ctx, app, &tmp) {
+                        Self::mark_seen(ctx, app, &tmp);
                         let crc = read_u32(&tmp.payload, 0);
                         app.on_ack_recv(ctx, &tmp, crc);
                     }
@@ -870,6 +1002,7 @@ impl<A: MeshApp> Mesh<A> {
         let size = pkt.path_hash_size();
         if pkt.is_route_flood()
             && !pkt.is_marked_do_not_retransmit()
+            && n < usize::from(PATH_HASH_COUNT_MASK)
             && (n + 1) * size <= MAX_PATH_SIZE
             && app.allow_packet_forward(ctx, pkt)
         {
@@ -887,8 +1020,8 @@ impl<A: MeshApp> Mesh<A> {
         let remaining = pkt.payload[0] >> 4;
         if pkt.payload[0] & 0x0F == PAYLOAD_TYPE_ACK && pkt.payload_len >= 5 {
             let mut tmp = multipart_inner(pkt);
-            if !ctx.tables.was_seen(&tmp) {
-                ctx.tables.mark_seen(&tmp);
+            if !Self::was_seen(ctx, app, &tmp) {
+                Self::mark_seen(ctx, app, &tmp);
                 remove_self_from_path(&mut tmp);
                 // multipart ACKs are expected ~300ms apart
                 Self::route_direct_recv_acks(ctx, app, &tmp, delay_ms + (remaining as u32 + 1) * 300);
@@ -920,18 +1053,14 @@ impl<A: MeshApp> Mesh<A> {
     /// Is a packet due, with enough TX budget and the inter-packet gap respected?
     pub fn tx_pending(&mut self, now: u64) -> bool {
         self.enter(now);
-        let ctx = &mut self.ctx;
-        if ctx.in_flight.is_some() || ctx.outbound.count_due(now) == 0 {
+        self.app.purge_expired_floods(&mut self.ctx);
+        let mut budget = self.ctx.tx_budget;
+        if budget.in_flight || self.ctx.outbound.count_due(now) == 0 {
             return false;
         }
-        ctx.update_tx_budget();
-        let est = ctx.radio.est_airtime_ms(MAX_TRANS_UNIT);
-        if ctx.tx_budget_ms < est / MIN_TX_BUDGET_AIRTIME_DIV {
-            let needed = est / MIN_TX_BUDGET_AIRTIME_DIV - ctx.tx_budget_ms;
-            ctx.next_tx_time = now + (needed as f32 / ctx.duty_cycle()) as u64;
-            return false;
-        }
-        now >= ctx.next_tx_time
+        budget.refill(now);
+        self.set_tx_budget(budget);
+        now >= self.ctx.next_tx_time && budget.balance_ms >= budget.minimum_credit(self.ctx.radio)
     }
 
     /// The radio reports channel activity. Returns `true` to defer, `false` to transmit anyway
@@ -952,7 +1081,16 @@ impl<A: MeshApp> Mesh<A> {
     /// Pop the next packet and serialize it; the caller must transmit it and then call
     /// [`Self::tx_done`] or [`Self::tx_failed`].
     pub fn tx_take(&mut self, now: u64) -> Option<TxFrame> {
+        // Another role may have used the radio since this one last checked readiness.
+        if self.app.shared_tx_budget().is_some() && !self.tx_pending(now) {
+            return None;
+        }
         self.enter(now);
+        self.app.purge_expired_floods(&mut self.ctx);
+        let mut budget = self.ctx.tx_budget;
+        if budget.in_flight {
+            return None;
+        }
         let ctx = &mut self.ctx;
         ctx.cad_busy_start = None;
         loop {
@@ -965,27 +1103,22 @@ impl<A: MeshApp> Mesh<A> {
             frame.cr = self.app.tx_coding_rate(ctx, &pkt).filter(|&cr| cr != ctx.radio.cr);
             let params = frame.cr.map_or(ctx.radio, |cr| ctx.radio.with_cr(cr));
             frame.timeout_ms = params.est_airtime_ms(len) * 3 / 2 + 100;
-            ctx.in_flight = Some(InFlight { start: now, flood: pkt.is_route_flood(), pkt, len });
+            let airtime_ms = params.time_on_air_us(len).div_ceil(1000);
+            ctx.in_flight = Some(InFlight { start: now, flood: pkt.is_route_flood(), pkt, len, airtime_ms });
+            budget.in_flight = true;
+            self.set_tx_budget(budget);
             return Some(frame);
         }
     }
 
     pub fn tx_done(&mut self, now: u64) {
         self.enter(now);
-        let ctx = &mut self.ctx;
-        let Some(f) = ctx.in_flight.take() else {
+        let Some(f) = self.ctx.in_flight.take() else {
             return;
         };
-        let t = (now - f.start) as u32;
-        ctx.stats.total_air_time_ms += t as u64;
-        ctx.update_tx_budget();
-        ctx.tx_budget_ms = ctx.tx_budget_ms.saturating_sub(t);
-        if ctx.tx_budget_ms < MIN_TX_BUDGET_RESERVE_MS {
-            let needed = MIN_TX_BUDGET_RESERVE_MS - ctx.tx_budget_ms;
-            ctx.next_tx_time = now + (needed as f32 / ctx.duty_cycle()) as u64;
-        } else {
-            ctx.next_tx_time = now;
-        }
+        let t = now.saturating_sub(f.start).min(u64::from(u32::MAX)) as u32;
+        self.charge_tx(now, t);
+        let ctx = &mut self.ctx;
         ctx.stats.n_packets_sent += 1;
         if f.flood {
             ctx.stats.n_sent_flood += 1;
@@ -997,7 +1130,10 @@ impl<A: MeshApp> Mesh<A> {
 
     pub fn tx_failed(&mut self, now: u64) {
         self.enter(now);
-        self.ctx.in_flight = None;
+        if let Some(f) = self.ctx.in_flight.take() {
+            // A missing TX_DONE can mean the whole frame was sent. Debit its estimate once.
+            self.charge_tx(now, f.airtime_ms);
+        }
         self.app.log_tx_fail(&self.ctx);
     }
 
@@ -1026,3 +1162,49 @@ fn multipart_inner(pkt: &Packet) -> Packet {
 }
 
 const _: () = assert!(PATH_HASH_SIZE == 1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Forwarder;
+
+    impl MeshApp for Forwarder {
+        fn allow_packet_forward(&mut self, _: &MeshCtx, _: &Packet) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn flood_retransmission_stops_at_the_last_encodable_hop() {
+        let id = LocalIdentity::from_seed(&[1; 32]);
+        let mut ctx = MeshCtx::new(id, [1; 16], RadioParams::default(), 0);
+        let mut app = Forwarder;
+
+        for route in [ROUTE_TYPE_FLOOD, ROUTE_TYPE_TRANSPORT_FLOOD] {
+            // One-byte hashes are limited by the count field. Wider hashes fill the path first.
+            for (size, limit) in [(1, 63), (2, 32), (3, 21)] {
+                let mut pkt = Packet::with_type(PAYLOAD_TYPE_ACK);
+                pkt.set_route_type(route);
+                pkt.set_path_hash_size_and_count(size, limit - 1);
+                let end = pkt.path_byte_len();
+                pkt.path[..end].fill(0x42);
+
+                assert!(matches!(
+                    Mesh::route_recv_packet(&mut ctx, &mut app, &mut pkt),
+                    Action::Retransmit { priority, .. } if usize::from(priority) == limit
+                ));
+                assert_eq!(pkt.path_hash_count(), limit);
+                assert_eq!(pkt.path_hash_size(), size);
+                assert!(pkt.path[..end].iter().all(|&byte| byte == 0x42));
+                assert_eq!(&pkt.path[end..end + size], &ctx.self_id.pub_key()[..size]);
+
+                let path = pkt.path;
+                let path_len = pkt.path_len;
+                assert_eq!(Mesh::route_recv_packet(&mut ctx, &mut app, &mut pkt), Action::Release);
+                assert_eq!(pkt.path_len, path_len);
+                assert_eq!(pkt.path, path);
+            }
+        }
+    }
+}

@@ -40,6 +40,8 @@ from meshcore import EventType, MeshCore
 
 REQ_OTA_BEGIN, REQ_OTA_DATA, REQ_OTA_STATUS, REQ_OTA_COMMIT, REQ_OTA_ABORT, REQ_OTA_INFO, REQ_OTA_MANIFEST = \
     range(0xF0, 0xF7)
+OTA_COMMIT_ALLOW_NO_ROLLBACK = 1
+OTA_ERR_NO_ROLLBACK_SPACE = 18
 CMD_SEND_BINARY_REQ = 0x32
 # companion serial frames are at most 176 bytes: cmd + pubkey (33) + req type + index (3) + data
 CHUNK = 140
@@ -55,7 +57,9 @@ ERRORS = {1: "no OTA slot", 2: "image too large", 3: "bad parameters", 4: "no se
           15: "the release is not signed by the owner key the device pins (sign it on the release server)",
           16: "over LoRa or TCP the device takes only signed releases, and it pins no root key "
               "(pin one with `set fw.root`, or update over BLE or USB)",
-          17: "an update is already installed and the device is restarting into it"}
+          17: "an update is already installed and the device is restarting into it",
+          18: "not enough staging space for the rollback plan (confirm --allow-no-rollback, "
+              "try a smaller delta, or install a UF2 over USB)"}
 BOARDS = {1: "heltec-v4", 2: "heltec-v3", 3: "xiao-c6", 4: "t-echo", 5: "promicro", 6: "heltec-paper",
           7: "heltec-t114", 8: "t3s3", 9: "heltec-t096", 10: "heltec-mesh-pocket"}
 ROLES = {1: "repeater", 2: "companion"}
@@ -66,6 +70,19 @@ DEFAULT_DELTA_TOOL = REPO / "target" / "release" / ("ota-delta.exe" if os.name =
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def confirm_no_rollback(preapproved):
+    if preapproved:
+        log("no room for rollback plan; proceeding without rollback (--allow-no-rollback)")
+        return True
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input("No room for rollback plan beside update. Install without rollback? [y/N]: ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes")
 
 
 def airtime_ms(length, sf, bw_khz, cr):
@@ -190,6 +207,8 @@ async def main():
     ap.add_argument("--images", type=pathlib.Path, default=DEFAULT_IMAGES, help="image store (delta bases)")
     ap.add_argument("--delta-tool", type=pathlib.Path, default=DEFAULT_DELTA_TOOL)
     ap.add_argument("--no-delta", action="store_true", help="always send the whole image")
+    ap.add_argument("--allow-no-rollback", action="store_true",
+                    help="if staging has no room for a rollback plan, install the verified image without rollback")
     ap.add_argument("--register", action="store_true", help="only add the image to the store (flashed over USB)")
     args = ap.parse_args()
 
@@ -319,11 +338,23 @@ async def main():
 
         # rewriting the slot from a compressed stream or a delta takes ~20 s on the repeater
         log("committing (the repeater rebuilds and verifies the image)")
+        no_rollback = False
         body = await ota.request(REQ_OTA_COMMIT, timeout=90, retries=2)
+        if body[0] == OTA_ERR_NO_ROLLBACK_SPACE:
+            if confirm_no_rollback(args.allow_no_rollback):
+                no_rollback = True
+                log("re-committing without rollback")
+                body = await ota.request(REQ_OTA_COMMIT, bytes([OTA_COMMIT_ALLOW_NO_ROLLBACK]), timeout=90, retries=2)
+            else:
+                await ota.request(REQ_OTA_ABORT, timeout=15, retries=2)
+                sys.exit(f"commit aborted: {ERRORS[OTA_ERR_NO_ROLLBACK_SPACE]}")
         if body[0]:
             sys.exit(f"commit failed: {ERRORS.get(body[0], body[0])}")
         store_image(args.images, image)
-        log("image verified by the repeater; it reboots into the new firmware (trial until healthy)")
+        if no_rollback:
+            log("image verified by the repeater; it reboots into the new firmware (WITHOUT rollback)")
+        else:
+            log("image verified by the repeater; it reboots into the new firmware (trial until healthy)")
     finally:
         await mc.disconnect()
 

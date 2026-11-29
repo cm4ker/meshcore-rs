@@ -53,6 +53,13 @@ pub const OUT_PATH_UNKNOWN: u8 = 0xFF;
 const MAX_SEARCH_RESULTS: usize = 24;
 const MAX_CONNECTIONS: usize = 16;
 const EXPECTED_ACK_TABLE_SIZE: usize = 8;
+const EXTRA_ACK_TABLE_SIZE: usize = 24;
+const PEER_DATA_SEEN_SIZE: usize = 32;
+const PEER_GUARD_TABLE_SIZE: usize = 32;
+const FLOOD_PATH_COOLDOWN_SECS: u32 = 20;
+const FLOOD_PATH_MAX_REVERSE_HOPS: usize = 4;
+const PATH_FRESH_SECS: u32 = 180;
+const PATH_PROTECT_MAX_HOPS: usize = 2;
 const ADVERT_PATH_TABLE_SIZE: usize = 16;
 const MAX_CHANNEL_DATA_LENGTH: usize = MAX_FRAME_SIZE - 9;
 /// Frames waiting for the transport before the oldest are dropped.
@@ -208,6 +215,7 @@ pub const PUSH_CODE_TRACE_DATA: u8 = 0x89;
 pub const PUSH_CODE_NEW_ADVERT: u8 = 0x8A;
 pub const PUSH_CODE_TELEMETRY_RESPONSE: u8 = 0x8B;
 pub const PUSH_CODE_BINARY_RESPONSE: u8 = 0x8C;
+pub(crate) const BINARY_RESPONSE_HEADER: [u8; 2] = [PUSH_CODE_BINARY_RESPONSE, 0];
 pub const PUSH_CODE_PATH_DISCOVERY_RESPONSE: u8 = 0x8D;
 pub const PUSH_CODE_CONTROL_DATA: u8 = 0x8E;
 pub const PUSH_CODE_CONTACT_DELETED: u8 = 0x8F;
@@ -557,6 +565,105 @@ struct AckEntry {
     contact: [u8; PUB_KEY_SIZE],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeerDataSeen {
+    sender: [u8; 6],
+    timestamp: u32,
+    app_id: u16,
+    hash: [u8; 8],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PeerGuard {
+    key_prefix: [u8; 6],
+    last_flood_path_s: u32,
+    path_confirmed_s: u32,
+}
+
+/// Heap-allocated overflow ACK ring (+24 slots) and optional `flood.guard` state, kept behind a
+/// single pointer so `Companion` and `ContactInfo` keep their layout.
+#[derive(Default)]
+struct CompanionGuard {
+    extra_acks: Vec<Option<AckEntry>>,
+    next_extra_ack: usize,
+    peer_data_seen: Vec<PeerDataSeen>,
+    next_peer_seen: usize,
+    peers: Vec<PeerGuard>,
+    next_peer: usize,
+}
+
+impl CompanionGuard {
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn push_extra_ack(&mut self, entry: AckEntry) {
+        if self.extra_acks.len() < EXTRA_ACK_TABLE_SIZE {
+            self.extra_acks.push(Some(entry));
+        } else {
+            self.extra_acks[self.next_extra_ack] = Some(entry);
+            self.next_extra_ack = (self.next_extra_ack + 1) % EXTRA_ACK_TABLE_SIZE;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn take_extra_ack(&mut self, ack: u32) -> Option<AckEntry> {
+        self.extra_acks.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.ack == ack)).and_then(Option::take)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn peer_data_is_dup(&mut self, sender: [u8; 6], timestamp: u32, app_id: u16, payload: &[u8]) -> bool {
+        let mut hash = [0u8; 8];
+        crypto::sha256(&mut hash, &[payload]);
+        let entry = PeerDataSeen { sender, timestamp, app_id, hash };
+        if self.peer_data_seen.contains(&entry) {
+            return true;
+        }
+        if self.peer_data_seen.len() < PEER_DATA_SEEN_SIZE {
+            self.peer_data_seen.push(entry);
+        } else {
+            self.peer_data_seen[self.next_peer_seen] = entry;
+            self.next_peer_seen = (self.next_peer_seen + 1) % PEER_DATA_SEEN_SIZE;
+        }
+        false
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn peer(&self, prefix: &[u8]) -> Option<&PeerGuard> {
+        self.peers.iter().find(|p| p.key_prefix[..] == *prefix)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn peer_mut(&mut self, prefix: &[u8]) -> &mut PeerGuard {
+        if let Some(pos) = self.peers.iter().position(|p| p.key_prefix[..] == *prefix) {
+            return &mut self.peers[pos];
+        }
+        let mut kp = [0u8; 6];
+        kp.copy_from_slice(&prefix[..6]);
+        let entry = PeerGuard { key_prefix: kp, last_flood_path_s: 0, path_confirmed_s: 0 };
+        if self.peers.len() < PEER_GUARD_TABLE_SIZE {
+            self.peers.push(entry);
+            self.peers.last_mut().unwrap()
+        } else {
+            let idx = self.next_peer;
+            self.next_peer = (self.next_peer + 1) % PEER_GUARD_TABLE_SIZE;
+            self.peers[idx] = entry;
+            &mut self.peers[idx]
+        }
+    }
+}
+
+fn uptime_s(now_ms: u64) -> u32 {
+    (now_ms / 1000) as u32 + 1
+}
+
 /// A server we are logged in to (`ConnectionInfo`). Upstream no longer sends the keep-alive
 /// pings (`checkConnections` is disabled), so only the bookkeeping remains.
 #[derive(Clone, Debug)]
@@ -659,6 +766,7 @@ pub struct Companion {
     dirty_contacts_expiry: u64,
     /// An imported advert, processed as if received (`_pendingLoopback`).
     loopback: Option<Box<Packet>>,
+    guard: Option<Box<CompanionGuard>>,
 }
 
 fn read_u32(b: &[u8], at: usize) -> u32 {
@@ -718,6 +826,7 @@ impl Companion {
             next_flood_advert: 0,
             dirty_contacts_expiry: 0,
             loopback: None,
+            guard: None,
         };
         c.reset_contacts();
         c.channels[0] = Channel::new("Public", &PUBLIC_GROUP_PSK); // pre-configured
@@ -1110,8 +1219,79 @@ impl Companion {
     ) {
         let dest = self.contacts[idx].id.hash();
         if let Some(path) = ctx.create_path_return(dest, secret, pkt.path_len, &pkt.path, extra_type, extra) {
-            self.send_flood_scoped(ctx, path, delay_ms);
+            if self.prefs.flood_guard {
+                self.send_path_return_guarded(ctx, idx, pkt, path, delay_ms);
+            } else {
+                self.send_flood_scoped(ctx, path, delay_ms);
+            }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn guard_mut(&mut self) -> &mut CompanionGuard {
+        self.guard.get_or_insert_with(|| Box::new(CompanionGuard::default()))
+    }
+
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    pub(super) fn record_expected_ack(&mut self, msg_sent: u64, ack: u32, contact: [u8; PUB_KEY_SIZE]) {
+        let prev = self.expected_acks[self.next_ack_idx].replace(AckEntry { msg_sent, ack, contact });
+        self.next_ack_idx = (self.next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
+        if let Some(evicted) = prev {
+            self.guard_mut().push_extra_ack(evicted);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    pub(super) fn clear_peer_path_state(&mut self, idx: usize, reset_cooldown: bool) {
+        if let Some(g) = &mut self.guard {
+            let prefix = &self.contacts[idx].id.pub_key[..6];
+            if let Some(p) = g.peers.iter_mut().find(|p| p.key_prefix[..] == *prefix) {
+                p.path_confirmed_s = 0;
+                if reset_cooldown {
+                    p.last_flood_path_s = 0;
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn note_path_confirmed(&mut self, idx: usize, now_ms: u64) {
+        if self.prefs.flood_guard && self.contacts[idx].has_out_path() {
+            let prefix: [u8; 6] = self.contacts[idx].id.pub_key[..6].try_into().unwrap();
+            self.guard_mut().peer_mut(&prefix).path_confirmed_s = uptime_s(now_ms);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn send_path_return_guarded(
+        &mut self, ctx: &mut MeshCtx, idx: usize, pkt: &Packet, path: Box<Packet>, delay_ms: u32,
+    ) {
+        let now_s = uptime_s(ctx.now);
+        let prefix: [u8; 6] = self.contacts[idx].id.pub_key[..6].try_into().unwrap();
+        let last = self.guard.as_ref().and_then(|g| g.peer(&prefix)).map_or(0, |p| p.last_flood_path_s);
+        if last != 0 && now_s.saturating_sub(last) < FLOOD_PATH_COOLDOWN_SECS {
+            if pkt.path_hash_count() <= FLOOD_PATH_MAX_REVERSE_HOPS {
+                let (rlen, rpath) = reverse_path(pkt.path_len, &pkt.path);
+                ctx.send_direct(path, rlen, &rpath, delay_ms);
+                return;
+            }
+            if self.contacts[idx].has_out_path() {
+                let (len, out) = (self.contacts[idx].out_path_len, self.contacts[idx].out_path);
+                ctx.send_direct(path, len, &out, delay_ms);
+                return;
+            }
+        }
+        self.guard_mut().peer_mut(&prefix).last_flood_path_s = now_s;
+        self.send_flood_scoped(ctx, path, delay_ms);
     }
 
     /// Round-trip manual path: the app's path to the contact, reversed, sent to the contact as a
@@ -1269,32 +1449,39 @@ impl Companion {
         self.contacts[idx].lastmod = ctx.current_time();
         self.mark_connection_active(ctx, idx);
 
-        let mut f = [0u8; MAX_FRAME_SIZE];
-        f[0] = RESP_CODE_MCRS;
-        f[1] = crate::mcrs::SUB_SYNC_PEER_DATA;
-        f[2] = pkt.snr as u8;
-        f[3..9].copy_from_slice(&self.contacts[idx].id.pub_key[..6]);
-        f[9] = if pkt.is_route_flood() { pkt.path_len } else { 0xFF };
-        f[10..14].copy_from_slice(&data[0..4]);
-        f[14..17 + payload_len].copy_from_slice(&data[5..8 + payload_len]);
+        let sender_prefix: [u8; 6] = self.contacts[idx].id.pub_key[..6].try_into().unwrap();
+        let sender_ts = read_u32(data, 0);
+        let duplicate = self.prefs.flood_guard
+            && self.guard_mut().peer_data_is_dup(sender_prefix, sender_ts, app_id, &data[8..8 + payload_len]);
 
-        let n = self.offline_queue.len();
-        let mut count = 0usize;
-        for _ in 0..n {
-            if let Some(q) = self.offline_queue.pop_front() {
-                if q.first() == Some(&RESP_CODE_MCRS) {
-                    count += 1;
+        if !duplicate {
+            let mut f = [0u8; MAX_FRAME_SIZE];
+            f[0] = RESP_CODE_MCRS;
+            f[1] = crate::mcrs::SUB_SYNC_PEER_DATA;
+            f[2] = pkt.snr as u8;
+            f[3..9].copy_from_slice(&sender_prefix);
+            f[9] = if pkt.is_route_flood() { pkt.path_len } else { 0xFF };
+            f[10..14].copy_from_slice(&data[0..4]);
+            f[14..17 + payload_len].copy_from_slice(&data[5..8 + payload_len]);
+
+            let n = self.offline_queue.len();
+            let mut count = 0usize;
+            for _ in 0..n {
+                if let Some(q) = self.offline_queue.pop_front() {
+                    if q.first() == Some(&RESP_CODE_MCRS) {
+                        count += 1;
+                    }
+                    self.offline_queue.push_back(q);
                 }
-                self.offline_queue.push_back(q);
             }
-        }
-        if count >= PEER_DATA_QUEUE_SIZE || n >= OFFLINE_QUEUE_SIZE {
-            if self.pop_offline(true).is_none() {
-                return;
+            if count >= PEER_DATA_QUEUE_SIZE || n >= OFFLINE_QUEUE_SIZE {
+                if self.pop_offline(true).is_none() {
+                    return;
+                }
             }
+            self.offline_queue.push_back(f[..17 + payload_len].to_vec());
+            self.write_frame(&[PUSH_CODE_MCRS, crate::mcrs::SUB_PEER_DATA_WAITING]);
         }
-        self.offline_queue.push_back(f[..17 + payload_len].to_vec());
-        self.write_frame(&[PUSH_CODE_MCRS, crate::mcrs::SUB_PEER_DATA_WAITING]);
 
         let mut ack = [0u8; 6];
         crypto::sha256(
@@ -1373,13 +1560,22 @@ impl Companion {
     /// `processAck`: a delivery confirmation for one of our messages. Returns the contact it came
     /// from.
     fn process_ack(&mut self, ctx: &MeshCtx, ack: u32) -> Option<usize> {
-        if let Some(slot) = self.expected_acks.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.ack == ack)) {
-            let e = slot.take().unwrap(); // the same ACK can arrive more than once
+        let hit = self
+            .expected_acks
+            .iter_mut()
+            .find(|e| e.as_ref().is_some_and(|e| e.ack == ack))
+            .and_then(Option::take)
+            .or_else(|| self.guard.as_mut().and_then(|g| g.take_extra_ack(ack)));
+        if let Some(e) = hit {
             let mut f = alloc::vec![PUSH_CODE_SEND_CONFIRMED];
             f.extend_from_slice(&ack.to_le_bytes());
             f.extend_from_slice(&((ctx.now - e.msg_sent) as u32).to_le_bytes());
             self.write_frame(&f);
-            return self.lookup_contact(&e.contact);
+            let idx = self.lookup_contact(&e.contact);
+            if let Some(i) = idx {
+                self.note_path_confirmed(i, ctx.now);
+            }
+            return idx;
         }
         None // `checkConnectionsAck`: keep-alives are no longer sent
     }
@@ -1459,31 +1655,60 @@ impl Companion {
             f.extend_from_slice(&data[4..]);
         } else if data.len() > 4 && tag == self.pending_req {
             self.pending_req = 0;
-            f.extend_from_slice(&[PUSH_CODE_BINARY_RESPONSE, 0]);
+            f.extend_from_slice(&BINARY_RESPONSE_HEADER);
             f.extend_from_slice(&tag.to_le_bytes());
             f.extend_from_slice(&data[4..]);
         } else {
             // unknown/unhandled responses (eg. pushed telemetry) go to the app as they are
-            f.extend_from_slice(&[PUSH_CODE_BINARY_RESPONSE, 0]);
+            f.extend_from_slice(&BINARY_RESPONSE_HEADER);
             f.extend_from_slice(data);
         }
         self.write_frame(&f);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn keep_shorter_path(&self, idx: usize, new_path_len: u8, now_ms: u64) -> bool {
+        let c = &self.contacts[idx];
+        if !c.has_out_path() {
+            return false;
+        }
+        let confirmed = self
+            .guard
+            .as_ref()
+            .and_then(|g| g.peer(&c.id.pub_key[..6]))
+            .map_or(0, |p| p.path_confirmed_s);
+        if confirmed == 0 || uptime_s(now_ms).saturating_sub(confirmed) > PATH_FRESH_SECS {
+            return false;
+        }
+        let old_hops = (c.out_path_len & 0x3F) as usize;
+        let new_hops = (new_path_len & 0x3F) as usize;
+        old_hops <= PATH_PROTECT_MAX_HOPS && new_hops > old_hops + 1
     }
 
     /// `onContactPathRecv` (base behaviour): store the new out-path and handle the extra.
     fn on_contact_path_recv(
         &mut self, ctx: &mut MeshCtx, idx: usize, path_len: u8, path: &[u8], extra_type: u8, extra: &[u8],
     ) {
+        let keep = self.prefs.flood_guard && self.keep_shorter_path(idx, path_len, ctx.now);
+        let mut path_changed = false;
         let c = &mut self.contacts[idx];
         c.rt_pending = false; // the contact found its own way here
-        let n = Packet::path_bytes_for(path_len).min(path.len());
-        c.out_path[..n].copy_from_slice(&path[..n]);
-        c.out_path_len = path_len;
         c.lastmod = ctx.current_time();
-        let mut f = alloc::vec![PUSH_CODE_PATH_UPDATED];
-        f.extend_from_slice(&c.id.pub_key);
-        self.write_frame(&f);
-        self.mark_contacts_dirty(ctx);
+        if !keep {
+            let n = Packet::path_bytes_for(path_len).min(path.len());
+            path_changed = c.out_path_len != path_len || c.out_path[..n] != path[..n];
+            c.out_path[..n].copy_from_slice(&path[..n]);
+            c.out_path_len = path_len;
+            let mut f = alloc::vec![PUSH_CODE_PATH_UPDATED];
+            f.extend_from_slice(&c.id.pub_key);
+            self.write_frame(&f);
+            self.mark_contacts_dirty(ctx);
+        }
+        if path_changed {
+            self.clear_peer_path_state(idx, false);
+        }
 
         if extra_type == PAYLOAD_TYPE_ACK && extra.len() >= 4 {
             self.process_ack(ctx, read_u32(extra, 0));

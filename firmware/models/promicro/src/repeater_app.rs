@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use embassy_executor::Spawner;
-use embassy_futures::select::{Either4, select4};
+use embassy_futures::select::{Either5, select5};
 use embassy_nrf::Peri;
 use embassy_nrf::nvmc::Nvmc;
 use embassy_nrf::peripherals;
@@ -34,7 +34,7 @@ use meshcore::{PRV_KEY_SIZE, PUB_KEY_SIZE};
 use meshcore_fw_core::ds3231::Rtc;
 use meshcore_fw_core::links::{BLE_CONNECTED, BLE_OUT};
 use meshcore_fw_core::noise::NoiseFloor;
-use meshcore_fw_core::radio::{LoraRadio, RxEvent};
+use meshcore_fw_core::radio::{LoraRadio, RxEvent, with_tx_watchdog};
 use meshcore_fw_core::sensors::Sensors;
 use meshcore_fw_core::storage::{Blob, SharedStore, Store};
 use static_cell::StaticCell;
@@ -44,8 +44,8 @@ use crate::console::UsbDriver;
 use crate::flash::Flash;
 use crate::{DATA_OVERFLOW, DATA_REGION, Spec, ble, console, println, sd};
 
-/// Without a pass of the main loop for this long, the watchdog restarts the board. The longest
-/// legitimate stall is one max-length SF12 transmission (~10 s); long anyway, as the watchdog
+/// Without a pass of the main loop or a TX watchdog feed for this long, the watchdog restarts the
+/// board. This leaves time for a firmware copy, as the watchdog
 /// keeps running into the UF2 bootloader (the 1200 baud touch is a soft reset), which does not
 /// feed it: copying the next firmware has to fit in.
 pub const WATCHDOG_SECS: u32 = 60;
@@ -94,6 +94,11 @@ pub trait Extras {
     /// A screen is wired (`set screen` is offered).
     fn has_screen(&self) -> bool {
         false
+    }
+
+    /// The next display poll and whether the button should wake the wait.
+    fn screen_wait(&self, now: u64) -> (Option<u64>, bool) {
+        (self.has_screen().then_some(now + 50), false)
     }
 
     /// The firmware started: a boot chirp if the node is not muted (`on`), and a board with a
@@ -276,29 +281,26 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
     }
     // count trial boots of a fresh update before anything can hang
     let in_trial = store.as_ref().is_some_and(|s| updates.check_trial(s));
+    try_migrate_upstream(&store);
     let prefs = load(&store, Blob::Prefs)
         .map(|d| NodePrefs::deserialize(&String::from_utf8_lossy(&d)))
         .unwrap_or_else(|| NodePrefs { tx_power_dbm: DEFAULT_TX_DBM, ..Default::default() });
 
     // ---- the radio: its supply, the receive side of the antenna switch, the chip
-    let Parts { mut radio, mut led, mut rxen, button, mut battery, i2c, hold: _hold } = parts;
+    let Parts { mut radio, mut led, mut rxen, mut button, mut battery, i2c, hold: _hold } = parts;
     Timer::after_millis(10).await; // the radio powers up
-    if let Err(e) = radio.init(prefs.radio, prefs.tx_power_dbm, prefs.rx_boosted_gain).await {
-        println!("ERROR: radio init failed: {e:?}");
-        // a firmware on trial that cannot use the radio counts as one that did not start
-        let give_up = in_trial.then(|| now_ms() + 10_000);
-        loop {
+    if let Err(e) = radio.init_with_retry(prefs.radio, prefs.tx_power_dbm, prefs.rx_boosted_gain).await {
+        println!("ERROR: radio init failed after retries: {e:?}; restarting");
+        // Leave time to see the error on USB and avoid rapid reboot loops.
+        // A trial that cannot start the radio still counts as a failed boot.
+        let restart_at = now_ms() + 10_000;
+        while now_ms() < restart_at {
             if prefs.led_enabled {
                 led.toggle();
             }
             Timer::after_millis(200).await;
-            if let Some(w) = &mut watchdog {
-                w.pet();
-            }
-            if give_up.is_some_and(|t| now_ms() >= t) {
-                cortex_m::peripheral::SCB::sys_reset();
-            }
         }
+        cortex_m::peripheral::SCB::sys_reset();
     }
     info!(
         "radio: {} MHz BW{} SF{} CR{} tx {} dBm",
@@ -351,7 +353,7 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
         .and_then(|d| d.get(..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())))
         .unwrap_or(0);
     let epoch: u32 = spec.build_epoch.parse::<u32>().unwrap_or(0).max(saved_epoch.saturating_add(1)).max(ram_epoch);
-    let ctx = MeshCtx::new(self_id.clone(), rng_seed, prefs.radio, epoch);
+    let ctx = MeshCtx::new(self_id.clone(), rng_seed, radio.params(), epoch);
     let board_info = BoardInfo {
         manufacturer: spec.manufacturer.into(),
         batt_mv,
@@ -418,6 +420,7 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
         seed[0] ^= 0x5A; // its own random stream
         let mut room = start_room(&store, &mesh, &entropy, seed);
         room.begin(now_ms());
+        mesh.share_tx_budget_with_room(&mut room);
         room.app.start(&mut room.ctx);
         room
     });
@@ -441,6 +444,7 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
     let mut ble_until: Option<u64> = None;
     let confirm_at = now_ms() + TRIAL_HEALTHY_MS;
     mesh.app.board.fw_trial_until = in_trial.then_some(confirm_at);
+    let mut button_down = button.is_low();
     loop {
         if let Some(w) = &mut watchdog {
             w.pet();
@@ -464,6 +468,7 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
             if !busy && cad {
                 busy = radio.channel_activity().await.unwrap_or(false);
             }
+            let now = now_ms();
             if !(busy && m.tx_defer_busy(now))
                 && let Some(frame) = m.tx_take(now)
             {
@@ -477,23 +482,28 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
                 if led_on {
                     led.on();
                 }
-                let res = radio.transmit(frame.bytes(), frame.timeout_ms).await;
+                let res = with_tx_watchdog(radio.transmit(frame.bytes(), frame.timeout_ms), || {
+                    if let Some(w) = &mut watchdog {
+                        w.pet();
+                    }
+                })
+                .await;
+                let tx_finished_at = now_ms();
                 led.off();
                 if let Some(r) = &mut rxen {
                     r.set_high();
                 }
-                if frame.cr.is_some() {
-                    let _ = radio.set_frame_cr(None);
-                }
-                if let Err(e) = radio.start_rx() {
-                    warn!("start_rx: {e:?}");
-                }
+                let rx = radio.resume_rx_after_tx(frame.cr.is_some()).await;
                 match res {
-                    Ok(()) => m.tx_done(now_ms()),
+                    Ok(()) => m.tx_done(tx_finished_at),
                     Err(e) => {
                         warn!("tx failed: {e:?}");
-                        m.tx_failed(now_ms());
+                        m.tx_failed(tx_finished_at);
                     }
+                }
+                if let Err(e) = rx {
+                    warn!("radio RX recovery failed: {e:?}, restarting");
+                    cortex_m::peripheral::SCB::sys_reset();
                 }
                 transmitted = true;
             }
@@ -503,10 +513,8 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
             continue;
         }
 
-        // sleep until a frame arrives, a CLI line or a BLE frame comes in, or a timer is due.
-        // Without a screen or GPS there is no button/NMEA polling to service at 20 Hz, so wake
-        // only for the next scheduled event (capped by the noise-floor cadence, well under WDT).
-        let idle_step = if extras.has_screen() || extras.has_gps() { 50 } else { NoiseFloor::INTERVAL_MS };
+        // Keep the GPS polling cadence. The display asks for its own deadlines only when needed.
+        let (screen_poll_at, wake_on_button) = extras.screen_wait(now);
         let mut wake = room
             .as_ref()
             .map_or(u64::MAX, |r| r.next_wakeup())
@@ -514,7 +522,16 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
             .min(next_noise)
             .min(next_batt)
             .min(next_sensors)
-            .min(now + idle_step);
+            .min(next_clock_save);
+        if extras.has_gps() {
+            wake = wake.min(now + 50);
+        }
+        if let Some(at) = screen_poll_at {
+            wake = wake.min(at);
+        }
+        if mesh.app.prefs.agc_reset_interval > 0 {
+            wake = wake.min(next_agc_reset);
+        }
         if let Some(t) = ble_until {
             wake = wake.min(t);
         }
@@ -525,9 +542,28 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
             wake = wake.min(confirm_at);
         }
         let wake = wake.max(now + 1);
-        let woke = select4(radio.wait_irq(), console::LINES.receive(), Timer::at(Instant::from_millis(wake)), ble::FRAMES_IN.receive());
-        match woke.await {
-            Either4::First(()) => match radio.read_rx() {
+        // A level wait also catches changes that happened before the GPIO was armed.
+        let button_changed = async {
+            if !wake_on_button {
+                core::future::pending::<()>().await;
+            } else if button_down {
+                button.wait_for_high().await;
+            } else {
+                button.wait_for_low().await;
+            }
+        };
+        let woke = select5(
+            radio.wait_irq(),
+            console::LINES.receive(),
+            Timer::at(Instant::from_millis(wake)),
+            ble::FRAMES_IN.receive(),
+            button_changed,
+        )
+        .await;
+        // Sample on return, before servicing anything that may await or take time.
+        button_down = button.is_low();
+        match woke {
+            Either5::First(()) => match radio.read_rx() {
                 Ok(RxEvent::Frame(f)) => {
                     let t = now_ms();
                     mesh.on_rx_frame(t, &f.data[..f.len], f.snr, f.rssi);
@@ -539,7 +575,7 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
                 Ok(RxEvent::Nothing) => {}
                 Err(e) => warn!("rx: {e:?}"),
             },
-            Either4::Second(line) => {
+            Either5::Second(line) => {
                 let cmd = String::from_utf8_lossy(&line);
                 let line = cmd.trim_end();
                 if line.trim() == "wdt test" {
@@ -558,8 +594,8 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
                     println!("  -> {reply}");
                 }
             }
-            Either4::Third(()) => {}
-            Either4::Fourth(frame) => {
+            Either5::Third(()) | Either5::Fifth(()) => {}
+            Either5::Fourth(frame) => {
                 if let Some(reply) = mesh.app.handle_link_frame(&frame) {
                     let _ = BLE_OUT.try_send(reply);
                 }
@@ -633,7 +669,7 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
 
         // the screen and the button
         let window = ble_pin.zip(ble_until).map(|(pin, until)| (pin, ota_name(&mesh.app.prefs.node_name), until));
-        if extras.poll(&mut mesh, button.is_low(), window, now) {
+        if extras.poll(&mut mesh, button_down, window, now) {
             if ble_until.is_none() {
                 let _ = mesh.app.handle_command(&mut mesh.ctx, 0, "start ota ble");
             } else if !BLE_CONNECTED.load(core::sync::atomic::Ordering::Relaxed) {
@@ -714,10 +750,16 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
             warn!("identity save failed");
         }
         if let Some(params) = fx.apply_radio {
-            if radio.apply_params(params).and_then(|_| radio.start_rx()).is_err() {
-                warn!("radio reconfigure failed");
+            let result = radio.apply_params(params).and_then(|()| {
+                mesh.ctx.radio = radio.params();
+                if let Some(room) = room.as_mut() {
+                    room.ctx.radio = mesh.ctx.radio;
+                }
+                radio.start_rx()
+            });
+            if let Err(e) = result {
+                warn!("radio reconfigure failed: {e:?}");
             }
-            mesh.ctx.radio = params;
         }
         if let Some(dbm) = fx.tx_power {
             let _ = radio.set_tx_power(dbm);
@@ -807,6 +849,36 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
                 updates.hand_over();
             }
             cortex_m::peripheral::SCB::sys_reset();
+        }
+    }
+}
+
+/// Fresh migration from upstream C++ MeshCore (e.g. BLE DFU / plain UF2): `DATA_REGION` is empty
+/// while upstream's `InternalFS` (LittleFS v1 at `0xED000..0xF4000`) holds the identity, prefs
+/// and ACL. Read-only so upstream's flash stays intact for rollback.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+fn try_migrate_upstream(store: &NrfStore) {
+    if load(store, Blob::Prefs).is_none() && load_identity(store).is_none() {
+        // SAFETY: internal flash 0xED000..0xF4000 is memory-mapped and readable.
+        let lfs_flash = unsafe { core::slice::from_raw_parts(0xED000 as *const u8, 0x7000) };
+        if let Some(up) = meshcore_fw_core::upstream_lfs::migrate_repeater(lfs_flash, DEFAULT_TX_DBM) {
+            if let Some(id) = &up.identity {
+                save_identity(store, id.private_key());
+            }
+            if let Some(p) = &up.prefs {
+                save(store, Blob::Prefs, p.serialize().as_bytes());
+            }
+            if let Some(acl) = &up.acl {
+                save(store, Blob::Acl, acl);
+            }
+            info!(
+                "migrated from upstream InternalFS (id={}, prefs={}, acl={})",
+                up.identity.is_some(),
+                up.prefs.is_some(),
+                up.acl.as_ref().map_or(0, |a| a.len() / 136),
+            );
         }
     }
 }

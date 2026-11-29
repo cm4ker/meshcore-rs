@@ -135,12 +135,8 @@ impl Companion {
                             None => self.write_err(ERR_CODE_TABLE_FULL),
                             Some((sent, expected_ack, est_timeout)) => {
                                 if expected_ack != 0 {
-                                    self.expected_acks[self.next_ack_idx] = Some(AckEntry {
-                                        msg_sent: ctx.now,
-                                        ack: expected_ack,
-                                        contact: self.contacts[idx].id.pub_key,
-                                    });
-                                    self.next_ack_idx = (self.next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
+                                    let contact = self.contacts[idx].id.pub_key;
+                                    self.record_expected_ack(ctx.now, expected_ack, contact);
                                 }
                                 self.write_sent(sent, expected_ack, est_timeout);
                             }
@@ -250,8 +246,10 @@ impl Companion {
             },
             CMD_RESET_PATH if len > PUB_KEY_SIZE => match self.lookup_contact(&frame[1..33]) {
                 Some(idx) => {
-                    self.contacts[idx].out_path_len = OUT_PATH_UNKNOWN;
-                    self.contacts[idx].rt_pending = false;
+                    let c = &mut self.contacts[idx];
+                    c.out_path_len = OUT_PATH_UNKNOWN;
+                    c.rt_pending = false;
+                    self.clear_peer_path_state(idx, true);
                     self.mark_contacts_dirty(ctx);
                     self.write_ok();
                 }
@@ -266,8 +264,12 @@ impl Companion {
                         let c = &mut self.contacts[idx];
                         c.lastmod = last_mod;
                         // a path the app set (or changed): the contact gets it reversed
-                        if (c.out_path_len, c.out_path) != before && c.has_out_path() {
+                        let path_changed = (c.out_path_len, c.out_path) != before;
+                        if path_changed && c.has_out_path() {
                             c.rt_pending = true;
+                        }
+                        if path_changed {
+                            self.clear_peer_path_state(idx, false);
                         }
                         self.mark_contacts_dirty(ctx);
                         self.write_ok();
@@ -727,6 +729,7 @@ impl Companion {
                             _ => self.write_err(ERR_CODE_ILLEGAL_ARG),
                         }
                     }
+                    b"flood_guard" => self.set_flood_guard_var(value),
                     b"time_sync" => {
                         let value = core::str::from_utf8(value).unwrap_or("").trim();
                         match self.time_command(ctx, value) {
@@ -913,6 +916,44 @@ impl Companion {
         found
     }
 
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn set_flood_guard_var(&mut self, value: &[u8]) {
+        match core::str::from_utf8(value).unwrap_or("").trim() {
+            "1" | "on" => {
+                self.prefs.flood_guard = true;
+                self.effects.save_prefs = true;
+                self.write_ok();
+            }
+            "0" | "off" => {
+                self.prefs.flood_guard = false;
+                self.effects.save_prefs = true;
+                self.write_ok();
+            }
+            _ => self.write_err(ERR_CODE_ILLEGAL_ARG),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn set_flood_guard_cmd(&mut self, v: &str) -> String {
+        match v.trim() {
+            "on" | "1" => {
+                self.prefs.flood_guard = true;
+                self.effects.save_prefs = true;
+                "OK".into()
+            }
+            "off" | "0" => {
+                self.prefs.flood_guard = false;
+                self.effects.save_prefs = true;
+                "OK".into()
+            }
+            _ => "Error: on or off".into(),
+        }
+    }
+
     /// `meshcore-rs` v2 extension commands (`SUB_SEND_PEER_DATA`, `SUB_SYNC_PEER_DATA`).
     #[cold]
     #[inline(never)]
@@ -951,12 +992,8 @@ impl Companion {
                 };
                 let (sent, est_timeout) = self.send_with_timeout(ctx, idx, pkt);
                 let expected_ack = u32::from_le_bytes(ack);
-                self.expected_acks[self.next_ack_idx] = Some(AckEntry {
-                    msg_sent: ctx.now,
-                    ack: expected_ack,
-                    contact: self.contacts[idx].id.pub_key,
-                });
-                self.next_ack_idx = (self.next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
+                let contact = self.contacts[idx].id.pub_key;
+                self.record_expected_ack(ctx.now, expected_ack, contact);
                 let mut f = [0u8; 11];
                 f[0] = RESP_CODE_MCRS;
                 f[1] = crate::mcrs::SUB_SEND_PEER_DATA;
@@ -1158,6 +1195,9 @@ impl Companion {
         });
         vars.push(alloc::format!("fw_channel:{}", release::channel_name(self.prefs.fw_channel)));
         vars.push(alloc::format!("time_sync:{}", crate::timesync::Mode::from_code(self.prefs.time_sync).name()));
+        if self.prefs.flood_guard {
+            vars.push(String::from("flood_guard:1"));
+        }
         // the custom variables are a comma-separated list, and in the app the hints are variables
         let status = self.fw_line(now).replace(',', ";").replace("set fw.root", "fw_root").replace("fw ", "fw_do ");
         vars.push(alloc::format!("fw_status:{status}"));
@@ -1580,6 +1620,10 @@ impl Companion {
             "OK".into()
         } else if cmd == "get rtpath" {
             format!("> {}", if p.round_trip_path { "on" } else { "off" })
+        } else if let Some(v) = cmd.strip_prefix("set flood.guard ") {
+            self.set_flood_guard_cmd(v)
+        } else if cmd == "get flood.guard" {
+            format!("> {}", if p.flood_guard { "on" } else { "off" })
         } else if cmd == "get name" {
             format!("> {}", p.node_name)
         } else if let Some(v) = cmd.strip_prefix("set pin ") {
