@@ -275,6 +275,7 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
     }
     // count trial boots of a fresh update before anything can hang
     let in_trial = store.as_ref().is_some_and(|s| updates.check_trial(s));
+    try_migrate_upstream(&store);
     let prefs = load(&store, Blob::Prefs)
         .map(|d| NodePrefs::deserialize(&String::from_utf8_lossy(&d)))
         .unwrap_or_else(|| NodePrefs { tx_power_dbm: DEFAULT_TX_DBM, ..Default::default() });
@@ -782,6 +783,36 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
                 updates.hand_over();
             }
             cortex_m::peripheral::SCB::sys_reset();
+        }
+    }
+}
+
+/// Fresh migration from upstream C++ MeshCore (e.g. BLE DFU / plain UF2): `DATA_REGION` is empty
+/// while upstream's `InternalFS` (LittleFS v1 at `0xED000..0xF4000`) holds the identity, prefs
+/// and ACL. Read-only so upstream's flash stays intact for rollback.
+#[cold]
+#[inline(never)]
+#[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+fn try_migrate_upstream(store: &NrfStore) {
+    if load(store, Blob::Prefs).is_none() && load_identity(store).is_none() {
+        // SAFETY: internal flash 0xED000..0xF4000 is memory-mapped and readable.
+        let lfs_flash = unsafe { core::slice::from_raw_parts(0xED000 as *const u8, 0x7000) };
+        if let Some(up) = meshcore_fw_core::upstream_lfs::migrate_repeater(lfs_flash, DEFAULT_TX_DBM) {
+            if let Some(id) = &up.identity {
+                save_identity(store, id.private_key());
+            }
+            if let Some(p) = &up.prefs {
+                save(store, Blob::Prefs, p.serialize().as_bytes());
+            }
+            if let Some(acl) = &up.acl {
+                save(store, Blob::Acl, acl);
+            }
+            info!(
+                "migrated from upstream InternalFS (id={}, prefs={}, acl={})",
+                up.identity.is_some(),
+                up.prefs.is_some(),
+                up.acl.as_ref().map_or(0, |a| a.len() / 136),
+            );
         }
     }
 }
