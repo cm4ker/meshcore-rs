@@ -439,6 +439,10 @@ impl<const LENDS: bool> FirmwareTarget for InPlaceTarget<LENDS> {
         !INSTALL_PENDING.load(Ordering::Relaxed) && self.claim()
     }
 
+    fn borrows_storage(&self) -> bool {
+        LENDS
+    }
+
     // a staged plan waits for the restart as checked: nothing may write over it
     fn erase(&mut self, offset: u32, len: u32) -> bool {
         if INSTALL_PENDING.load(Ordering::Relaxed) || offset + len > self.capacity() || !self.claim() {

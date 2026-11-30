@@ -2226,6 +2226,299 @@ fn a_repeater_restarts_into_its_update_only_once_a_neighbour_has_loaded_its_own(
     assert!(r.app.handle_command(&mut r.ctx, 0, "fw").contains("installing 0.5.2 #5"));
 }
 
+/// Wraps a `MemStore` to record every offset read and optionally simulate cache eviction (`CHANGED`)
+/// followed by a `FETCHING` round before serving the same file again.
+struct TrackingStore {
+    inner: meshcore::fwshare::MemStore,
+    offsets: std::rc::Rc<std::cell::RefCell<Vec<u32>>>,
+    /// When true, `read` returns `None` (`status::CHANGED`), simulating a rebooted/evicted cache.
+    evicted: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Remaining `FETCHING` replies to return before `offer` serves `READY` again.
+    fetch_rounds: std::rc::Rc<std::cell::Cell<u8>>,
+}
+
+impl meshcore::fwshare::FwStore for TrackingStore {
+    fn offer(&mut self, q: &meshcore::fwshare::FwQuery) -> meshcore::fwshare::Offer {
+        let left = self.fetch_rounds.get();
+        if left > 0 {
+            self.fetch_rounds.set(left - 1);
+            return meshcore::fwshare::Offer::Fetching { retry_secs: 15 };
+        }
+        self.evicted.set(false);
+        self.inner.offer(q)
+    }
+    fn read(&mut self, id: u32, offset: u32, buf: &mut [u8]) -> Option<usize> {
+        if self.evicted.get() {
+            return None;
+        }
+        self.offsets.borrow_mut().push(offset);
+        self.inner.read(id, offset, buf)
+    }
+}
+
+/// A `RamSlots` target that claims it borrows storage (like a Pro Micro/T114 companion).
+struct BorrowingSlots(RamSlots);
+
+impl meshcore::ota::FirmwareTarget for BorrowingSlots {
+    fn capacity(&self) -> u32 { self.0.capacity() }
+    fn borrows_storage(&self) -> bool { true }
+    fn erase(&mut self, o: u32, l: u32) -> bool { self.0.erase(o, l) }
+    fn write(&mut self, o: u32, d: &[u8]) -> bool { self.0.write(o, d) }
+    fn read(&mut self, o: u32, b: &mut [u8]) -> bool { self.0.read(o, b) }
+    fn activate(&mut self, s: u32) -> bool { self.0.activate(s) }
+    fn running_capacity(&self) -> u32 { self.0.running_capacity() }
+    fn read_running(&mut self, o: u32, b: &mut [u8]) -> bool { self.0.read_running(o, b) }
+}
+
+#[test]
+fn a_repeater_resumes_an_interrupted_lora_download_from_where_it_stopped() {
+    use meshcore::release::{board, role};
+    let root = LocalIdentity::from_seed(&[42; 32]);
+    let base = esp_image(&[1u8; 3_000]);
+    let image = esp_image(&noise(8_000));
+    let file = delta_release_for(&root, board::HELTEC_V4, role::REPEATER, 0, 5, &base, &image);
+    assert!(file.len() > 6_000, "multi-piece delta: {} bytes", file.len());
+
+    let offsets = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut serving = repeater(1);
+    serving.app.prefs.fw_serve = true;
+    serving.app.fw_store = Some(Box::new(TrackingStore {
+        inner: meshcore::fwshare::MemStore::new(file.clone(), 77),
+        offsets: offsets.clone(),
+        evicted: std::rc::Rc::new(std::cell::Cell::new(false)),
+        fetch_rounds: std::rc::Rc::new(std::cell::Cell::new(0)),
+    }));
+    serving.app.start(&mut serving.ctx);
+
+    let (mut r, slot) = self_updating_repeater(3, &root, &base);
+    r.app.fw_store = Some(Box::new(Offline));
+    let mut air = Air::new();
+    air.link(0, 1);
+    air.run(&mut [&mut serving, &mut r], 20_000);
+
+    assert!(r.app.handle_command(&mut r.ctx, 0, "fw update").starts_with("OK"));
+    air.run(&mut [&mut serving, &mut r], 40_000);
+    let progress_before = match r.app.fw_state() {
+        FwState::Downloading { done, .. } => done,
+        other => panic!("expected Downloading, got {other:?}"),
+    };
+    assert!(progress_before > 1000, "made real progress before blackout: {progress_before}");
+
+    // sender goes silent past the full backed-off retry window (~2.7 min)
+    serving.app.prefs.fw_serve = false;
+    air.run(&mut [&mut serving, &mut r], 210_000);
+    let paused_done = match r.app.fw_state() {
+        FwState::Paused { done, total, .. } => {
+            assert_eq!(total, file.len() as u32);
+            done
+        }
+        other => panic!("expected Paused, got {other:?}"),
+    };
+    assert!(paused_done >= progress_before, "kept progress: {paused_done} vs {progress_before}");
+    assert!(r.app.ota.busy(), "OTA session stayed open for resume");
+
+    // sender returns: clear recorded offsets and wait for automatic resume after 5 min
+    offsets.borrow_mut().clear();
+    serving.app.prefs.fw_serve = true;
+    air.run(&mut [&mut serving, &mut r], 15 * 60_000);
+    assert!(r.app.take_effects().reboot, "resumed and installed: {:?}", r.app.fw_state());
+    assert!(slot.borrow().1);
+    assert_eq!(&slot.borrow().0[..image.len()], &image[..]);
+    let min_resumed = offsets.borrow().iter().copied().min().expect("resumed reads");
+    assert_eq!(min_resumed, paused_done, "resumed directly at paused offset without restarting from 0");
+}
+
+#[test]
+fn a_repeater_resumes_after_status_changed_and_fetching() {
+    use meshcore::release::{board, role};
+    let root = LocalIdentity::from_seed(&[42; 32]);
+    let base = esp_image(&[1u8; 3_000]);
+    let image = esp_image(&noise(8_000));
+    let file = delta_release_for(&root, board::HELTEC_V4, role::REPEATER, 0, 5, &base, &image);
+
+    let offsets = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let evicted = std::rc::Rc::new(std::cell::Cell::new(false));
+    let fetch_rounds = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut serving = repeater(1);
+    serving.app.prefs.fw_serve = true;
+    serving.app.fw_store = Some(Box::new(TrackingStore {
+        inner: meshcore::fwshare::MemStore::new(file.clone(), 77),
+        offsets: offsets.clone(),
+        evicted: evicted.clone(),
+        fetch_rounds: fetch_rounds.clone(),
+    }));
+    serving.app.start(&mut serving.ctx);
+
+    let (mut r, slot) = self_updating_repeater(3, &root, &base);
+    r.app.fw_store = Some(Box::new(Offline));
+    let mut air = Air::new();
+    air.link(0, 1);
+    air.run(&mut [&mut serving, &mut r], 20_000);
+
+    assert!(r.app.handle_command(&mut r.ctx, 0, "fw update").starts_with("OK"));
+    air.run(&mut [&mut serving, &mut r], 40_000);
+    let done_before = match r.app.fw_state() {
+        FwState::Downloading { done, .. } => done,
+        other => panic!("expected Downloading, got {other:?}"),
+    };
+    assert!(done_before > 1000);
+
+    // sender evicts the slot (`status::CHANGED`) and needs one `FETCHING` cycle to reload the same file
+    offsets.borrow_mut().clear();
+    evicted.set(true);
+    fetch_rounds.set(1);
+    air.run(&mut [&mut serving, &mut r], 10 * 60_000);
+    assert!(r.app.take_effects().reboot, "resumed after CHANGED+FETCHING: {:?}", r.app.fw_state());
+    assert!(slot.borrow().1);
+    assert_eq!(&slot.borrow().0[..image.len()], &image[..]);
+    let min_resumed = offsets.borrow().iter().copied().min().expect("resumed reads");
+    assert!(min_resumed >= done_before, "did not restart from 0: min offset {min_resumed} < {done_before}");
+}
+
+#[test]
+fn a_repeater_completes_lora_download_under_strict_duty_cycle() {
+    use meshcore::release::{board, role};
+    /// Charges real estimated LoRa airtime on TX so `TxBudget` enforces the node's duty cycle.
+    struct AirtimeNode<'a>(&'a mut Mesh<Repeater>);
+    impl Node for AirtimeNode<'_> {
+        fn rx(&mut self, now: u64, raw: &[u8]) {
+            self.0.on_rx_frame(now, raw, 8.0, -70.0);
+        }
+        fn tx(&mut self, now: u64) -> Vec<Vec<u8>> {
+            self.0.poll(now);
+            let mut out = Vec::new();
+            while self.0.tx_pending(now) {
+                let f = self.0.tx_take(now).unwrap();
+                let air = self.0.ctx.radio.est_airtime_ms(f.len).max(1_100) as u64;
+                out.push(f.bytes().to_vec());
+                self.0.tx_done(now + air);
+            }
+            out
+        }
+        fn wake(&self) -> u64 {
+            self.0.next_wakeup()
+        }
+    }
+
+    let root = LocalIdentity::from_seed(&[42; 32]);
+    let base = esp_image(&[1u8; 3_000]);
+    let image = esp_image(&noise(4_000));
+    let file = delta_release_for(&root, board::HELTEC_V4, role::REPEATER, 0, 5, &base, &image);
+
+    // 10% duty cycle (af=9) with an empty TX bucket forces ~11 s between 182-byte replies (> 8 s
+    // initial ANSWER_WAIT_MS). Previously this triggered the tag-mismatch death spiral and aborted.
+    let mut serving = serving_repeater(file.clone());
+    serving.app.prefs.airtime_factor = 9.0;
+    let (mut r, slot) = self_updating_repeater(3, &root, &base);
+    r.app.fw_store = Some(Box::new(Offline));
+    let mut air = Air::new();
+    air.link(0, 1);
+    air.run(&mut [&mut serving, &mut r], 20_000);
+
+    // Drain serving's 1-hour TX credit down to ~0 (not deeply negative) so TxBudget immediately
+    // enforces ~11 s gaps between 1100 ms replies.
+    let mut t = air.now;
+    serving.poll(t);
+    while serving.ctx.remaining_tx_budget_ms() > 1_000 {
+        let pkt = serving.ctx.create_raw_data(&[0xAA; 180]).unwrap();
+        serving.ctx.send_zero_hop(pkt, 0);
+        assert!(serving.tx_take(t).is_some());
+        t += 1_000;
+        serving.tx_done(t);
+    }
+    air.now = t;
+    r.poll(t);
+
+    assert!(r.app.handle_command(&mut r.ctx, 0, "fw update").starts_with("OK"));
+    {
+        let mut throttled = AirtimeNode(&mut serving);
+        air.run(&mut [&mut throttled, &mut r], 30 * 60_000);
+    }
+    assert!(r.app.take_effects().reboot, "completed despite >8 s duty-cycle latency: {:?}", r.app.fw_state());
+    assert!(slot.borrow().1);
+    assert_eq!(&slot.borrow().0[..image.len()], &image[..]);
+}
+
+#[test]
+fn a_repeater_pulls_even_when_the_serving_neighbour_is_in_its_acl() {
+    use meshcore::release::{board, role};
+    let root = LocalIdentity::from_seed(&[42; 32]);
+    let base = esp_image(&[5u8; 4000]);
+    let image = esp_image(&[6u8; 4100]);
+    let file = delta_release_for(&root, board::HELTEC_V4, role::REPEATER, 0, 5, &base, &image);
+
+    let mut serving = serving_repeater(file);
+    let (mut r, slot) = self_updating_repeater(3, &root, &base);
+    r.app.fw_store = Some(Box::new(Offline));
+    // register the serving neighbour in the pulling repeater's ACL
+    let key_hex = meshcore::util::to_hex(serving.ctx.self_id.pub_key());
+    assert!(r.app.handle_command(&mut r.ctx, 0, &format!("setperm {key_hex} 1")).starts_with("OK"));
+
+    let mut air = Air::new();
+    air.link(0, 1);
+    air.run(&mut [&mut serving, &mut r], 20_000);
+    assert!(r.app.handle_command(&mut r.ctx, 0, "fw update").starts_with("OK"));
+    air.run(&mut [&mut serving, &mut r], 120_000);
+    assert!(r.app.take_effects().reboot, "pulled despite ACL entry: {:?}", r.app.fw_state());
+    assert!(slot.borrow().1);
+    assert_eq!(&slot.borrow().0[..image.len()], &image[..]);
+}
+
+#[test]
+fn a_companion_resumes_unless_storage_is_borrowed() {
+    let root = LocalIdentity::from_seed(&[42; 32]);
+    let base = esp_image(&[1u8; 3_000]);
+    let image = esp_image(&noise(8_000));
+    let file = delta_release(&root, 5, &base, &image);
+
+    // 1. Normal target: pauses and resumes from where it stopped
+    let offsets = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut serving = repeater(1);
+    serving.app.prefs.fw_serve = true;
+    serving.app.fw_store = Some(Box::new(TrackingStore {
+        inner: meshcore::fwshare::MemStore::new(file.clone(), 77),
+        offsets: offsets.clone(),
+        evicted: std::rc::Rc::new(std::cell::Cell::new(false)),
+        fetch_rounds: std::rc::Rc::new(std::cell::Cell::new(0)),
+    }));
+    serving.app.start(&mut serving.ctx);
+    let (mut c, slot) = pulling_companion(&root, &base);
+    let mut air = Air::new();
+    air.link(0, 1);
+    air.run(&mut [&mut serving, &mut c], 20_000);
+    let _ = c.app.fw_check_now(&c.ctx, true);
+    air.run(&mut [&mut serving, &mut c], 20_000);
+    assert!(matches!(c.app.fw_state(), FwState::Downloading { done, .. } if done > 1000), "{:?}", c.app.fw_state());
+
+    serving.app.prefs.fw_serve = false;
+    air.run(&mut [&mut serving, &mut c], 210_000);
+    let paused_done = match c.app.fw_state() {
+        FwState::Paused { done, .. } => done,
+        other => panic!("expected Paused, got {other:?}"),
+    };
+    offsets.borrow_mut().clear();
+    serving.app.prefs.fw_serve = true;
+    air.run(&mut [&mut serving, &mut c], 15 * 60_000);
+    assert!(slot.borrow().1 && c.app.take_effects().reboot, "{:?}", c.app.fw_state());
+    assert_eq!(&slot.borrow().0[..image.len()], &image[..]);
+    assert_eq!(offsets.borrow().iter().copied().min(), Some(paused_done));
+
+    // 2. Target that borrows companion storage: releases session instead of pausing across a sleep
+    let mut serving = serving_repeater(file);
+    let (mut c, slot) = pulling_companion(&root, &base);
+    c.app.ota.target = Some(Box::new(BorrowingSlots(RamSlots { running: base, slot: slot.clone() })));
+    let mut air = Air::new();
+    air.link(0, 1);
+    air.run(&mut [&mut serving, &mut c], 20_000);
+    let _ = c.app.fw_check_now(&c.ctx, false);
+    air.run(&mut [&mut serving, &mut c], 20_000);
+    assert!(matches!(c.app.fw_state(), FwState::Downloading { done, .. } if done > 1000));
+    serving.app.prefs.fw_serve = false;
+    air.run(&mut [&mut serving, &mut c], 210_000);
+    assert!(matches!(c.app.fw_state(), FwState::Failed { .. }), "borrowing target must abort: {:?}", c.app.fw_state());
+    assert!(!c.app.ota.busy(), "OTA session released");
+}
+
 #[test]
 fn companion_takes_the_time_from_a_beacon_and_the_app_does_not_see_it() {
     use meshcore::timesync::{self, Clock, Token};

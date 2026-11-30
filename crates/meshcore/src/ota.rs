@@ -120,6 +120,11 @@ pub trait FirmwareTarget {
     fn in_place_shift(&self) -> Option<u32> {
         None
     }
+    /// Whether an active session borrows storage the node uses for its own data (so a paused pull
+    /// should release it rather than hold it across a wait).
+    fn borrows_storage(&self) -> bool {
+        false
+    }
     /// Size of the running firmware's slot (the base of delta updates); 0 if it can't be read.
     fn running_capacity(&self) -> u32 {
         0
@@ -849,6 +854,8 @@ pub struct OtaEndpoint {
     /// The inactive firmware slot, if the platform supports updates.
     pub target: Option<Box<dyn FirmwareTarget>>,
     session: Option<OtaSession>,
+    /// Incremented whenever `session` is started, replaced or cleared.
+    session_gen: u32,
     /// Requests handled so far: a platform can tell from it when an update was last active.
     pub requests: u32,
     /// Length and hash of the running image, computed on the first INFO.
@@ -932,6 +939,21 @@ impl OtaEndpoint {
         self.session.is_some()
     }
 
+    /// Monotonic id of the active update session, or `None` when no session is open.
+    pub fn session_id(&self) -> Option<u32> {
+        self.session.as_ref().map(|_| self.session_gen)
+    }
+
+    /// Whether the platform target borrows storage needed for normal operation while a session is open.
+    pub fn borrows_storage(&self) -> bool {
+        self.target.as_deref().is_some_and(FirmwareTarget::borrows_storage)
+    }
+
+    fn set_session(&mut self, session: Option<OtaSession>) {
+        self.session = session;
+        self.session_gen = self.session_gen.wrapping_add(1);
+    }
+
     /// Feed one chunk directly (used by [`crate::fwshare::Loader`]), returning the real write or
     /// stream error instead of silently dropping it as the fire-and-forget `REQ_TYPE_OTA_DATA`
     /// wire frame does.
@@ -951,7 +973,7 @@ impl OtaEndpoint {
     pub fn handle_remote(&mut self, payload: &[u8], firmware_version: &str) -> (Option<Vec<u8>>, OtaOutcome) {
         if payload.first() == Some(&REQ_TYPE_OTA_BEGIN) && self.roots.is_empty() {
             self.requests = self.requests.wrapping_add(1);
-            self.session = None;
+            self.set_session(None);
             return (Some(vec![OtaError::NoRoot as u8, 0, 0]), OtaOutcome::None);
         }
         self.handle(payload, firmware_version)
@@ -1032,7 +1054,7 @@ impl OtaEndpoint {
                 let raw_size = read_u32(40);
                 let base_len = read_u32(44);
                 let base_sha: Option<[u8; 32]> = payload.get(48..80).and_then(|b| b.try_into().ok());
-                self.session = None;
+                self.set_session(None);
                 let image_len = if flags & 1 != 0 { raw_size } else { size };
                 let res = self.check_release(sha, image_len).and_then(|()| match (self.target.as_deref_mut(), sha) {
                     (None, _) => Err(OtaError::NoTarget),
@@ -1046,7 +1068,7 @@ impl OtaEndpoint {
                 })
                 .map(|mut s| {
                     s.crc_chunks = flags & 4 != 0;
-                    self.session = Some(s);
+                    self.set_session(Some(s));
                 });
                 let total = self.session.as_ref().map_or(0, |s| s.total_chunks() as u16);
                 let mut out = vec![status(res)];
@@ -1099,7 +1121,7 @@ impl OtaEndpoint {
                 };
                 let outcome = match (res, self.session.as_ref(), self.target.as_deref_mut()) {
                     (Ok(()), ..) => {
-                        self.session = None;
+                        self.set_session(None);
                         self.release = None;
                         self.committed = true;
                         OtaOutcome::Committed
@@ -1123,7 +1145,7 @@ impl OtaEndpoint {
                 (Some(vec![status(res)]), outcome)
             }
             REQ_TYPE_OTA_ABORT => {
-                self.session = None;
+                self.set_session(None);
                 self.envelope.clear();
                 self.release = None;
                 (Some(vec![0]), OtaOutcome::None)

@@ -40,6 +40,10 @@ pub fn fw_text(state: &FwState, trial: Option<(u64, &str)>, app: bool) -> FwText
         FwState::Downloading { release, from, done, total } => {
             FwText { state: release.to_string(), detail: format!("от {from}"), progress: Some((*done, *total)) }
         }
+        FwState::Paused { why, done, total, retry, .. } => {
+            let state = if *retry == 0 { "Пауза".into() } else { format!("Пауза · {}", hm(*retry)) };
+            FwText { state, detail: reason(why), progress: Some((*done, *total)) }
+        }
         FwState::Ready { release, .. } => text(format!("{release} готова"), String::new()),
         FwState::Held { release } => text(format!("{release} готова"), "ждет соседа".into()),
         FwState::Skipped { release } => text("Актуально".into(), format!("{release} откатили")),
@@ -142,5 +146,19 @@ mod tests {
             "180 КБ > лимит PKIO"
         );
         assert_eq!(reason("OTA: commit failed: Flash"), "OTA: commit failed: Flash");
+        let paused = fw_text(
+            &FwState::Paused {
+                release: meshcore::fwstate::Release::new("0.9.0", 239),
+                why: "PKIO stopped answering".into(),
+                done: 103_424,
+                total: 125_952,
+                retry: 1_793_635_980,
+            },
+            None,
+            false,
+        );
+        assert_eq!(paused.state, "Пауза · 16:13");
+        assert_eq!(paused.detail, "PKIO: нет ответа");
+        assert_eq!(paused.progress, Some((103_424, 125_952)));
     }
 }

@@ -173,24 +173,24 @@ pub fn sort_neighbours(list: &mut [&Neighbour], key: fn(&Neighbour) -> i64) {
 /// Fixed-window rate limiter (`RateLimiter.h`).
 #[derive(Clone, Debug)]
 struct RateLimiter {
-    start: u32,
-    secs: u32,
+    start: u64,
+    window_ms: u64,
     maximum: u16,
     count: u16,
 }
 
 impl RateLimiter {
     const fn new(maximum: u16, secs: u32) -> Self {
-        Self { start: 0, secs, maximum, count: 0 }
+        Self { start: 0, window_ms: secs as u64 * 1000, maximum, count: 0 }
     }
 
     /// The window's allowance is used up (without counting anything).
-    fn exhausted(&self, now: u32) -> bool {
-        now < self.start.wrapping_add(self.secs) && self.count >= self.maximum
+    fn exhausted(&self, now: u64) -> bool {
+        self.count >= self.maximum && now.saturating_sub(self.start) < self.window_ms
     }
 
-    fn allow(&mut self, now: u32) -> bool {
-        if now < self.start.wrapping_add(self.secs) {
+    fn allow(&mut self, now: u64) -> bool {
+        if self.count > 0 && now.saturating_sub(self.start) < self.window_ms {
             self.count = self.count.saturating_add(1);
             self.count <= self.maximum
         } else {
@@ -849,7 +849,7 @@ impl Repeater {
     /// past [`BAD_LOGINS_MAX`] in [`BAD_LOGINS_SECS`] none is compared until the window ends, so
     /// a search for the password over LoRa takes ages. An empty one is no guess and isn't counted.
     fn check_password(&mut self, ctx: &MeshCtx, password: &[u8]) -> Option<bool> {
-        let now = (ctx.now / 1000) as u32;
+        let now = ctx.now;
         if self.bad_logins.exhausted(now) {
             return None;
         }
@@ -1094,7 +1094,7 @@ impl Repeater {
 
     /// Common prologue of the anonymous info requests: `{reply-path-len}{reply-path}`.
     fn anon_prologue(&mut self, ctx: &MeshCtx, sender_timestamp: u32, data: &[u8], reply: &mut Vec<u8>) -> bool {
-        if !self.anon_limiter.allow(ctx.current_time()) {
+        if !self.anon_limiter.allow(ctx.now) {
             return false;
         }
         let Some(&path_len) = data.first() else {
@@ -1116,7 +1116,7 @@ impl Repeater {
     /// request. Only while this node hands updates on, and at about one a second.
     #[cfg(feature = "net")]
     fn fw_request(&mut self, ctx: &MeshCtx, sender_timestamp: u32, kind: u8, data: &[u8], reply: &mut Vec<u8>) -> bool {
-        if !self.prefs.fw_serve || !self.fw_limiter.allow(ctx.current_time()) {
+        if !self.prefs.fw_serve || !self.fw_limiter.allow(ctx.now) {
             return false;
         }
         let Some(store) = self.fw_store.as_deref_mut() else {
@@ -1573,12 +1573,18 @@ impl MeshApp for Repeater {
         if i >= self.acl.len() || data.len() < 5 {
             return;
         }
-        // the gateway asked for the time may be a client too: its key decrypts the answer first
-        if payload_type == PAYLOAD_TYPE_RESPONSE
-            && self.timesync.peer().is_some_and(|(id, _)| *id == self.acl[i].id)
-            && self.timesync.on_answer(ctx, data)
-        {
-            return;
+        // the neighbour asked for an update or the time may be a client too: its key decrypts the answer first
+        if payload_type == PAYLOAD_TYPE_RESPONSE {
+            if self.autoupdate.peer().is_some_and(|(id, _)| *id == self.acl[i].id)
+                && self.auto_update_answer(ctx, data)
+            {
+                return;
+            }
+            if self.timesync.peer().is_some_and(|(id, _)| *id == self.acl[i].id)
+                && self.timesync.on_answer(ctx, data)
+            {
+                return;
+            }
         }
         if self.room.is_some() {
             return self.room_peer_data(ctx, pkt, payload_type, i, secret, data);
@@ -1702,7 +1708,7 @@ impl MeshApp for Repeater {
             && p.len() >= 6
             && !self.prefs.disable_fwd
             && !self.is_hidden_node()
-            && self.discover_limiter.allow(ctx.current_time())
+            && self.discover_limiter.allow(ctx.now)
         {
             let filter = p[1];
             let tag = read_u32(p, 2);
@@ -2790,6 +2796,8 @@ impl Repeater {
             if was == fwstate::mode::OFF && m != fwstate::mode::OFF {
                 // switched on: the first check now rather than in twelve hours
                 self.fw_check_soon(ctx);
+            } else if m == fwstate::mode::OFF {
+                self.fw_abort_if_off();
             }
             let ch = release::channel_name(self.prefs.fw_channel);
             return match (m, self.auto_blocked()) {

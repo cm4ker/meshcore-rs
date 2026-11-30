@@ -13,7 +13,7 @@ use super::*;
 use crate::FIRMWARE_VERSION;
 #[cfg(feature = "net")]
 use crate::fwshare::Offer;
-use crate::fwshare::{self, FW_PIECE, FwQuery, Loader, status};
+use crate::fwshare::{self, ANSWER_WAIT_MS, FW_PIECE, FwQuery, Loader, PendingTags, Resume, status};
 use crate::fwstate::{self, FwState, mode};
 use crate::ota::{OtaOutcome, REQ_TYPE_OTA_ABORT, REQ_TYPE_OTA_COMMIT};
 
@@ -22,10 +22,12 @@ const FIRST_CHECK_MS: u64 = 10 * 60_000;
 const CHECK_EVERY_MS: u64 = 12 * 3_600_000;
 /// After a failure or with no repeater to ask.
 const RETRY_LATER_MS: u64 = 3_600_000;
+/// Pause before attempting to resume an interrupted LoRa download from where it stopped.
+const RESUME_RETRY_MS: u64 = 5 * 60_000;
+/// Resume rounds before giving up and discarding partial progress (~2 hours at 5 min each).
+const MAX_RESUME_ROUNDS: u8 = 24;
 /// While an update over the app link is under way.
 const BUSY_RETRY_MS: u64 = 10 * 60_000;
-/// A request and its answer take well under a second on air; past this it is asked again.
-const ANSWER_WAIT_MS: u64 = 8_000;
 const TRIES: u8 = 6;
 /// Between pieces: an update leaves the channel to the others most of the time.
 const PIECE_GAP_MS: u64 = 1_200;
@@ -67,13 +69,17 @@ pub struct FwPull {
     step: Step,
     /// When the step is due: the end of a sleep, or the deadline of an answer.
     at: u64,
-    tag: u32,
+    tags: PendingTags,
+    wait_ms: u64,
     tries: u8,
     repeater: [u8; PUB_KEY_SIZE],
     file_id: u32,
     release: fwstate::Release,
     /// The update session being fed, while the file comes.
     loader: Option<Loader>,
+    /// Open OTA session we can resume if a LoRa pull is interrupted mid-patch.
+    resume: Option<Resume>,
+    resume_rounds: u8,
     by_hand: Option<Hand>,
     /// The next query was asked for by hand: the repeater should not answer from what it knew.
     fresh: bool,
@@ -87,12 +93,15 @@ impl Default for FwPull {
             state: FwState::Waiting { at: 0 },
             step: Step::Sleep,
             at: FIRST_CHECK_MS,
-            tag: 0,
+            tags: PendingTags::default(),
+            wait_ms: ANSWER_WAIT_MS,
             tries: 0,
             repeater: [0; PUB_KEY_SIZE],
             file_id: 0,
             release: fwstate::Release::default(),
             loader: None,
+            resume: None,
+            resume_rounds: 0,
             by_hand: None,
             fresh: false,
             server_down: false,
@@ -144,7 +153,7 @@ impl Companion {
 
     pub(super) fn fw_pull_loop(&mut self, ctx: &mut MeshCtx) {
         if self.fw_blocked().is_some() {
-            if !matches!(self.fwpull.step, Step::Sleep | Step::Ready) {
+            if !matches!(self.fwpull.step, Step::Sleep | Step::Ready) || self.fw_owns_ota_session() {
                 self.fw_pull_reset();
             }
             return;
@@ -160,7 +169,7 @@ impl Companion {
             Step::Load { .. } => {}
             Step::Query | Step::Get { .. } if self.fwpull.tries >= TRIES => {
                 let name = self.fw_repeater_name();
-                self.fw_pull_fail(ctx, alloc::format!("no answer from {name}"));
+                self.fw_pull_pause(ctx, alloc::format!("no answer from {name}"));
             }
             Step::Query => self.fw_query(ctx),
             Step::Get { offset } => self.fw_get(ctx, offset),
@@ -222,6 +231,7 @@ impl Companion {
         }
         self.fwpull.by_hand = Some(if update { Hand::Update } else { Hand::Check });
         self.fwpull.at = ctx.now;
+        self.fwpull.resume_rounds = 0;
         self.fwpull.fresh = true; // asked by hand
         #[cfg(feature = "net")]
         let whom = if self.fw_from_store() {
@@ -253,7 +263,9 @@ impl Companion {
     pub fn fw_install(&mut self) -> Result<String, String> {
         if self.fwpull.step != Step::Ready {
             return Err(match &self.fwpull.state {
-                FwState::Downloading { .. } => alloc::format!("not downloaded yet: {}", self.fwpull.state.line()),
+                FwState::Downloading { .. } | FwState::Paused { .. } => {
+                    alloc::format!("not downloaded yet: {}", self.fwpull.state.line())
+                }
                 _ => "nothing downloaded: fw check first".into(),
             });
         }
@@ -291,9 +303,30 @@ impl Companion {
         }
     }
 
+    /// Whether the currently open `self.ota` session belongs to this pull.
+    fn fw_owns_ota_session(&self) -> bool {
+        self.fwpull.resume.is_some_and(|r| self.ota.session_id() == Some(r.session))
+    }
+
+    /// Remember the open OTA session and next file offset so an interruption can resume from it.
+    fn fw_record_resume(&mut self, offset: u32) {
+        if let Some(len) = self.fwpull.loader.as_ref().filter(|l| l.started()).map(Loader::file_len)
+            && let Some(session) = self.ota.session_id()
+        {
+            let p = &mut self.fwpull;
+            p.resume = Some(Resume {
+                file_id: p.file_id,
+                len,
+                counter: p.release.counter,
+                offset,
+                session,
+            });
+        }
+    }
+
     fn fw_pull_reset(&mut self) {
         // a download given up leaves the update slot free (on some boards it is borrowed)
-        if self.fwpull.loader.is_some() && self.ota.busy() {
+        if self.fw_owns_ota_session() {
             self.ota.handle(&[REQ_TYPE_OTA_ABORT], FIRMWARE_VERSION);
         }
         let state = core::mem::replace(&mut self.fwpull.state, FwState::Off);
@@ -314,6 +347,31 @@ impl Companion {
     fn fw_pull_fail(&mut self, ctx: &MeshCtx, why: String) {
         let retry = self.fw_next_check(ctx, RETRY_LATER_MS);
         self.fw_sleep(ctx, RETRY_LATER_MS, FwState::Failed { why, retry });
+    }
+
+    /// Keep an open mid-patch session and retry sooner to resume; falls back to [`Self::fw_pull_fail`]
+    /// if nothing can be resumed, the target borrows companion storage, or resume rounds are exhausted.
+    fn fw_pull_pause(&mut self, ctx: &MeshCtx, why: String) {
+        let Some(r) = self.fwpull.resume.filter(|_| {
+            self.fw_owns_ota_session()
+                && self.fwpull.loader.is_some()
+                && !self.ota.borrows_storage()
+                && self.fwpull.resume_rounds < MAX_RESUME_ROUNDS
+        }) else {
+            return self.fw_pull_fail(ctx, why);
+        };
+        self.fwpull.resume_rounds += 1;
+        let retry = if self.prefs.fw_mode != mode::OFF || self.fwpull.by_hand.is_some() {
+            fwstate::wall(ctx.current_time(), ctx.now, ctx.now + RESUME_RETRY_MS)
+        } else {
+            0
+        };
+        let p = &mut self.fwpull;
+        p.step = Step::Sleep;
+        p.tags.clear();
+        p.tries = 0;
+        p.at = ctx.now.saturating_add(RESUME_RETRY_MS);
+        p.state = FwState::Paused { release: p.release.clone(), why, done: r.offset, total: r.len, retry };
     }
 
     /// The update itself failed: stop retrying automatically and wait for a manual `fw check`/`fw update`.
@@ -379,12 +437,15 @@ impl Companion {
     /// A check: the release server through the store while the node is on Wi-Fi, else a
     /// repeater over LoRa.
     fn fw_check(&mut self, ctx: &mut MeshCtx) {
-        if self.ota.busy() {
+        if self.ota.busy() && !self.fw_owns_ota_session() {
             // an update over the app link is under way
+            self.fwpull.loader = None;
+            self.fwpull.resume = None;
             self.fwpull.at = ctx.now + BUSY_RETRY_MS;
             return;
         }
         self.fwpull.tries = 0;
+        self.fwpull.tags.clear();
         self.fwpull.server_down = false;
         #[cfg(feature = "net")]
         if self.fw_from_store() {
@@ -400,8 +461,15 @@ impl Companion {
                     return self.fw_sleep(ctx, CHECK_EVERY_MS, FwState::Skipped { release });
                 }
                 Offer::Ready { len, id, counter, version } if counter > q.counter => {
+                    // the companion's HTTP stream starts from byte 0: replace any paused LoRa session
+                    if self.fw_owns_ota_session() {
+                        self.ota.handle(&[REQ_TYPE_OTA_ABORT], FIRMWARE_VERSION);
+                    }
                     let release = fwstate::Release::new(&version, counter);
                     let p = &mut self.fwpull;
+                    p.resume = None;
+                    p.resume_rounds = 0;
+                    p.file_id = id;
                     p.step = Step::Load { id, offset: 0 };
                     p.loader = Some(Loader::new(len, self.prefs.fw_channel));
                     p.state = FwState::Downloading { release: release.clone(), from: server, done: 0, total: len };
@@ -448,9 +516,15 @@ impl Companion {
                 break;
             }
             match loader.feed(&mut self.ota, offset, &buf[..n]) {
-                Ok(Some(next)) => offset = next,
+                Ok(Some(next)) => {
+                    offset = next;
+                    self.fw_record_resume(offset);
+                }
                 Ok(None) => return self.fw_loaded(),
-                Err(why) => return self.fw_pull_stop(why.into()),
+                Err(why) => {
+                    self.fw_record_resume(offset);
+                    return self.fw_pull_stop(why.into());
+                }
             }
         }
         self.fwpull.step = Step::Load { id, offset };
@@ -484,7 +558,7 @@ impl Companion {
 
     /// Send FW request `kind` to the repeater, zero-hop (it is a neighbour), its answer due back
     /// the same way.
-    fn fw_send(&mut self, ctx: &mut MeshCtx, kind: u8, payload: &[u8]) -> bool {
+    fn fw_send(&mut self, ctx: &mut MeshCtx, kind: u8, payload: &[u8], piece: bool) -> bool {
         let Some(idx) = self.lookup_contact(&self.fwpull.repeater) else {
             return false;
         };
@@ -498,9 +572,9 @@ impl Companion {
             return false;
         };
         ctx.send_zero_hop(pkt, 0);
-        self.fwpull.tag = tag;
+        self.fwpull.tags.push(tag, ctx.now);
         self.fwpull.tries += 1;
-        self.fwpull.at = ctx.now + ANSWER_WAIT_MS;
+        self.fwpull.at = ctx.now + fwshare::retry_wait_ms(self.fwpull.wait_ms, self.fwpull.tries, piece);
         true
     }
 
@@ -518,7 +592,7 @@ impl Companion {
                     true => alloc::format!("{server}no repeater heard directly; one with fw.serve on is needed"),
                     false => alloc::format!("{} is not a contact", crate::util::to_hex(&self.prefs.fw_source)),
                 };
-                return self.fw_pull_fail(ctx, why);
+                return self.fw_pull_pause(ctx, why);
             };
             self.fwpull.repeater = self.contacts[idx].id.pub_key;
         }
@@ -530,8 +604,8 @@ impl Companion {
         if !matches!(self.fwpull.state, FwState::Fetching { .. }) {
             self.fwpull.state = FwState::Asking { whom: self.fw_repeater_name() };
         }
-        if !self.fw_send(ctx, fwshare::ANON_REQ_TYPE_FW_QUERY, &q.to_bytes()) {
-            self.fw_pull_fail(ctx, "the repeater is not a contact".into());
+        if !self.fw_send(ctx, fwshare::ANON_REQ_TYPE_FW_QUERY, &q.to_bytes(), false) {
+            self.fw_pull_pause(ctx, "the repeater is not a contact".into());
         }
     }
 
@@ -541,21 +615,24 @@ impl Companion {
         let mut req = self.fwpull.file_id.to_le_bytes().to_vec();
         req.extend_from_slice(&offset.to_le_bytes());
         req.push(len);
-        if !self.fw_send(ctx, fwshare::ANON_REQ_TYPE_FW_GET, &req) {
-            self.fw_pull_fail(ctx, "the repeater is not a contact".into());
+        if !self.fw_send(ctx, fwshare::ANON_REQ_TYPE_FW_GET, &req, true) {
+            self.fw_pull_pause(ctx, "the repeater is not a contact".into());
         }
     }
 
     /// An answer from contact `idx`; false if it is not one this node waits for.
     pub(super) fn fw_pull_answer(&mut self, ctx: &mut MeshCtx, idx: usize, data: &[u8]) -> bool {
         let waiting = matches!(self.fwpull.step, Step::Query | Step::Get { .. });
-        if !waiting || data.len() < 5 || read_u32(data, 0) != self.fwpull.tag {
+        if !waiting || data.len() < 5 {
             return false;
         }
         if self.contacts[idx].id.pub_key != self.fwpull.repeater {
             return false;
         }
-        self.fwpull.tag = 0;
+        let Some(rtt) = self.fwpull.tags.rtt(read_u32(data, 0), ctx.now) else {
+            return false;
+        };
+        self.fwpull.tags.clear();
         self.fwpull.tries = 0;
         let body = &data[5..];
         let name = self.contacts[idx].name_lossy();
@@ -567,6 +644,7 @@ impl Companion {
             }
             (Step::Query, status::READY) if body.len() >= 13 => {
                 let len = read_u32(body, 0);
+                let id = read_u32(body, 4);
                 let counter = read_u32(body, 8);
                 let vlen = (body[12] as usize).min(body.len() - 13);
                 let release = fwstate::Release::new(&String::from_utf8_lossy(&body[13..13 + vlen]), counter);
@@ -574,11 +652,22 @@ impl Companion {
                     self.fw_sleep(ctx, CHECK_EVERY_MS, FwState::Skipped { release });
                     return true;
                 }
-                self.fwpull.file_id = read_u32(body, 4);
-                self.fwpull.loader = Some(Loader::new(len, self.prefs.fw_channel));
-                self.fwpull.state = FwState::Downloading { release: release.clone(), from: name, done: 0, total: len };
+                let offset = match self.fwpull.resume {
+                    Some(r) if r.matches(id, len, counter, self.ota.session_id()) && self.fwpull.loader.is_some() => r.offset,
+                    _ => {
+                        if self.fw_owns_ota_session() {
+                            self.ota.handle(&[REQ_TYPE_OTA_ABORT], FIRMWARE_VERSION);
+                        }
+                        self.fwpull.resume = None;
+                        self.fwpull.resume_rounds = 0;
+                        self.fwpull.loader = Some(Loader::new(len, self.prefs.fw_channel));
+                        0
+                    }
+                };
+                self.fwpull.file_id = id;
+                self.fwpull.state = FwState::Downloading { release: release.clone(), from: name, done: offset, total: len };
                 self.fwpull.release = release;
-                self.fw_get(ctx, 0);
+                self.fw_get(ctx, offset);
             }
             (Step::Query, status::FETCHING) => {
                 let secs = body.get(..2).map_or(60, |b| u16::from_le_bytes([b[0], b[1]])).clamp(10, 900);
@@ -590,18 +679,26 @@ impl Companion {
                 let at = ctx.current_time();
                 self.fw_sleep(ctx, CHECK_EVERY_MS, FwState::UpToDate { whom: name, at })
             }
-            (Step::Query, _) => self.fw_pull_fail(ctx, alloc::format!("{name} has no updates now")),
+            (Step::Query, _) => self.fw_pull_pause(ctx, alloc::format!("{name} has no updates now")),
             (Step::Get { offset }, status::READY) if read_u32(body, 0) == offset && body.len() > 4 => {
+                self.fwpull.wait_ms = fwshare::adapt_wait_ms(self.fwpull.wait_ms, rtt);
+                self.fwpull.resume_rounds = 0;
                 if let Err(why) = self.fw_piece(ctx, offset, &body[4..]) {
+                    self.fw_record_resume(offset);
                     self.fw_pull_stop(why.into());
                 }
             }
             (Step::Get { .. }, status::CHANGED) => {
-                // the repeater holds another file now: start over
+                // the repeater holds another file now (or restarted): ask again, keeping any open
+                // session so we resume if it offers the same delta again
+                if !self.fw_owns_ota_session() {
+                    self.fwpull.loader = None;
+                    self.fwpull.resume = None;
+                }
                 self.fwpull.step = Step::Query;
                 self.fw_query(ctx);
             }
-            (Step::Get { .. }, _) => self.fw_pull_fail(ctx, alloc::format!("{name} could not send the update")),
+            (Step::Get { .. }, _) => self.fw_pull_pause(ctx, alloc::format!("{name} could not send the update")),
             _ => {}
         }
         true
@@ -626,6 +723,7 @@ impl Companion {
             Some(next) => {
                 self.fwpull.step = Step::Get { offset: next };
                 self.fwpull.at = ctx.now + PIECE_GAP_MS;
+                self.fw_record_resume(next);
             }
             None => self.fw_loaded(),
         }
@@ -637,6 +735,10 @@ impl Companion {
         let len = self.fwpull.loader.as_ref().map_or(0, |l| l.file_len());
         let install = self.prefs.fw_mode == mode::INSTALL || self.fwpull.by_hand == Some(Hand::Update);
         self.fwpull.step = Step::Ready;
+        self.fwpull.resume = None;
+        self.fwpull.resume_rounds = 0;
+        self.fwpull.tags.clear();
+        self.fwpull.wait_ms = ANSWER_WAIT_MS;
         self.fwpull.by_hand = None;
         self.fwpull.state = FwState::Ready { release: self.fwpull.release.clone(), len };
         if install {

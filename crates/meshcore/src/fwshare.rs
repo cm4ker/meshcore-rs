@@ -238,6 +238,11 @@ impl Loader {
         self.len
     }
 
+    /// The header was accepted and the update session has begun taking patch pieces.
+    pub fn started(&self) -> bool {
+        self.header.is_some()
+    }
+
     /// The release, once the header is in.
     pub fn manifest(&self) -> Option<&Manifest> {
         self.header.as_ref().map(|h| &h.envelope.manifest)
@@ -324,6 +329,89 @@ impl Loader {
 
 /// Envelope pieces fed to the update session.
 const ENVELOPE_PIECE: usize = 128;
+
+/// Base timeout waiting for a LoRa FW reply on fast links.
+pub const ANSWER_WAIT_MS: u64 = 8_000;
+/// Ceiling for the adaptive first-try wait when a neighbour is duty-cycle throttled.
+const MAX_BASE_WAIT_MS: u64 = 30_000;
+/// Ceiling for a single retry wait during backoff.
+const MAX_RETRY_WAIT_MS: u64 = 60_000;
+
+/// Adapt the base piece-reply wait from an observed round-trip time `rtt_ms`.
+pub fn adapt_wait_ms(current: u64, rtt_ms: u64) -> u64 {
+    let base = current.max(ANSWER_WAIT_MS);
+    let target = rtt_ms.saturating_add(4_000).clamp(ANSWER_WAIT_MS, MAX_BASE_WAIT_MS);
+    if target >= base { target } else { (base * 3 / 4).max(target) }
+}
+
+/// Wait after sending `attempt` (1-based) of a piece (`piece = true`) or query (`false`):
+/// piece retries back off (x1.5 up to 60 s) so a duty-cycle-throttled or busy neighbour can reply.
+pub fn retry_wait_ms(base_ms: u64, attempt: u8, piece: bool) -> u64 {
+    if !piece {
+        return ANSWER_WAIT_MS;
+    }
+    let mut wait = base_ms.max(ANSWER_WAIT_MS);
+    for _ in 1..attempt {
+        wait = (wait * 3 / 2).min(MAX_RETRY_WAIT_MS);
+    }
+    wait
+}
+
+/// Tags sent for the current LoRa request, with when each was sent: accepting any of them keeps a
+/// late reply (e.g. delayed by the neighbour's TX duty-cycle budget) from being dropped after a
+/// retry, and gives its true round-trip time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PendingTags {
+    tags: [u32; 6],
+    sent: [u64; 6],
+    len: u8,
+}
+
+impl PendingTags {
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub fn push(&mut self, tag: u32, now: u64) {
+        let n = self.len as usize;
+        if n < self.tags.len() {
+            self.tags[n] = tag;
+            self.sent[n] = now;
+            self.len += 1;
+        } else {
+            self.tags.copy_within(1.., 0);
+            self.sent.copy_within(1.., 0);
+            let last = self.tags.len() - 1;
+            self.tags[last] = tag;
+            self.sent[last] = now;
+        }
+    }
+
+    /// If `tag` matches one of the pending attempts, return its round-trip time at `now`.
+    pub fn rtt(&self, tag: u32, now: u64) -> Option<u64> {
+        let i = self.tags[..self.len as usize].iter().position(|&t| t == tag)?;
+        Some(now.saturating_sub(self.sent[i]))
+    }
+}
+
+/// A download paused mid-patch whose update session is still open, so it can pick up from
+/// `offset` when the same delta file (`file_id`, `len`, `counter`) is offered again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resume {
+    pub file_id: u32,
+    pub len: u32,
+    pub counter: u32,
+    pub offset: u32,
+    /// [`OtaEndpoint::session_id`] when the session was opened: guards against another OTA
+    /// replacing or aborting it while paused.
+    pub session: u32,
+}
+
+impl Resume {
+    pub fn matches(&self, file_id: u32, len: u32, counter: u32, ota_session: Option<u32>) -> bool {
+        self.file_id == file_id && self.len == len && self.counter == counter && ota_session == Some(self.session)
+    }
+}
 
 /// A delta file as it comes from a server, in order, read by a [`Loader`]: what came and was not
 /// taken yet, and the last [`Stream::BEHIND`] bytes taken. The loader asks for its pieces in order,
@@ -808,5 +896,37 @@ mod tests {
             }
         };
         assert_eq!(err, "the update slot can't be written");
+    }
+
+    #[test]
+    fn pending_tags_tracks_attempts_and_rtts() {
+        let mut t = PendingTags::default();
+        for i in 1..=8u32 {
+            t.push(i * 10, i as u64 * 1000);
+        }
+        // keeps the newest 6 attempts
+        assert_eq!(t.rtt(10, 10_000), None);
+        assert_eq!(t.rtt(20, 10_000), None);
+        assert_eq!(t.rtt(30, 10_000), Some(7_000));
+        assert_eq!(t.rtt(80, 10_000), Some(2_000));
+        t.clear();
+        assert_eq!(t.rtt(80, 10_000), None);
+    }
+
+    #[test]
+    fn retry_wait_backs_off_and_adapts_to_slow_links() {
+        // query stays at base 8 s
+        assert_eq!(retry_wait_ms(20_000, 1, false), ANSWER_WAIT_MS);
+        assert_eq!(retry_wait_ms(20_000, 2, false), ANSWER_WAIT_MS);
+        // piece backs off x1.5 up to 60 s
+        let waits: Vec<u64> = (1..=6).map(|n| retry_wait_ms(ANSWER_WAIT_MS, n, true)).collect();
+        assert_eq!(waits, alloc::vec![8_000, 12_000, 18_000, 27_000, 40_500, 60_000]);
+        // slow RTT raises base wait immediately; fast RTT decays smoothly back to 8 s
+        let slow = adapt_wait_ms(ANSWER_WAIT_MS, 11_000);
+        assert_eq!(slow, 15_000);
+        assert_eq!(adapt_wait_ms(slow, 11_000), 15_000, "steady under steady slow RTT");
+        assert_eq!(adapt_wait_ms(slow, 1_000), 11_250);
+        assert_eq!(adapt_wait_ms(11_250, 1_000), 8_437);
+        assert_eq!(adapt_wait_ms(8_437, 1_000), ANSWER_WAIT_MS);
     }
 }

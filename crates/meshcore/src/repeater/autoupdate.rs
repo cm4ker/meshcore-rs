@@ -16,8 +16,8 @@ use alloc::string::ToString;
 
 use super::*;
 #[cfg(feature = "net")]
-use crate::fwshare::{self, Offer};
-use crate::fwshare::{FW_PIECE, FwQuery, Loader, MAX_LORA_FILE, status};
+use crate::fwshare::Offer;
+use crate::fwshare::{self, ANSWER_WAIT_MS, FW_PIECE, FwQuery, Loader, MAX_LORA_FILE, PendingTags, Resume, status};
 use crate::fwstate::{self, FwState, mode};
 use crate::ota::{REQ_TYPE_OTA_ABORT, REQ_TYPE_OTA_COMMIT};
 
@@ -27,16 +27,18 @@ use crate::ota::{REQ_TYPE_OTA_ABORT, REQ_TYPE_OTA_COMMIT};
 const FIRST_CHECK_MS: u64 = 10 * 60_000;
 const CHECK_EVERY_MS: u64 = 12 * 3_600_000;
 const RETRY_LATER_MS: u64 = 3_600_000;
+/// Pause before attempting to resume an interrupted download from where it stopped.
+const RESUME_RETRY_MS: u64 = 5 * 60_000;
+/// Resume rounds before giving up and discarding partial progress (~2 hours at 5 min each).
+const MAX_RESUME_ROUNDS: u8 = 24;
 /// While an update from someone else is under way.
 const BUSY_RETRY_MS: u64 = 10 * 60_000;
 /// Pieces fed per pass of the main loop: it keeps serving the radio meanwhile.
 #[cfg(feature = "net")]
 const PIECES_PER_PASS: usize = 8;
-/// Over LoRa: a request and its answer take well under a second on air; past this it is asked again.
-const ANSWER_WAIT_MS: u64 = 8_000;
 /// Queries to one neighbour before the next is asked: most repeaters do not hand updates on.
 const QUERY_TRIES: u8 = 2;
-/// Requests for one piece before the pull gives up.
+/// Requests for one piece before the pull pauses to resume later.
 const PIECE_TRIES: u8 = 6;
 /// Between pieces: a repeater's delta is tens of kilobytes, and the channel is everyone's. With the
 /// request and its answer (about 1.1 s at SF7/62.5 kHz) a piece takes some 4 s, the pull a quarter
@@ -90,9 +92,13 @@ pub(super) struct AutoUpdate {
     asked: u8,
     /// The store said the server can't be reached: that is why a neighbour is asked.
     server_down: bool,
-    tag: u32,
+    tags: PendingTags,
+    wait_ms: u64,
     tries: u8,
     file_id: u32,
+    /// Open OTA session we can resume if the pull is interrupted mid-patch.
+    resume: Option<Resume>,
+    resume_rounds: u8,
     /// Asked by hand: the neighbour should ask its server again rather than answer from what it knew.
     fresh: bool,
 }
@@ -110,9 +116,12 @@ impl AutoUpdate {
             others: Vec::new(),
             asked: 0,
             server_down: false,
-            tag: 0,
+            tags: PendingTags::default(),
+            wait_ms: ANSWER_WAIT_MS,
             tries: 0,
             file_id: 0,
+            resume: None,
+            resume_rounds: 0,
             fresh: false,
         }
     }
@@ -202,6 +211,7 @@ impl Repeater {
         }
         self.autoupdate.by_hand = Some(if update { Hand::Update } else { Hand::Check });
         self.autoupdate.at = ctx.now;
+        self.autoupdate.resume_rounds = 0;
         // asked by hand: not what the store (or the neighbour's) last heard from the server
         self.autoupdate.fresh = true;
         #[cfg(feature = "net")]
@@ -234,6 +244,29 @@ impl Repeater {
         }
     }
 
+    /// Switched off (`set fw.auto off`): release any in-progress or paused session not started by hand.
+    pub(super) fn fw_abort_if_off(&mut self) {
+        if self.auto_blocked() == Some(FwState::Off)
+            && !matches!(self.autoupdate.step, Step::Ready | Step::Install)
+        {
+            if self.owns_ota_session() {
+                self.ota.handle(&[REQ_TYPE_OTA_ABORT], FIRMWARE_VERSION);
+            }
+            let a = &mut self.autoupdate;
+            a.step = Step::Sleep;
+            a.loader = None;
+            a.resume = None;
+            a.resume_rounds = 0;
+            a.peer = None;
+            a.others.clear();
+            a.tags.clear();
+            a.wait_ms = ANSWER_WAIT_MS;
+            if matches!(a.state, FwState::Downloading { .. } | FwState::Paused { .. } | FwState::Asking { .. } | FwState::Fetching { .. }) {
+                a.state = FwState::Off;
+            }
+        }
+    }
+
     /// `fw install`: the update downloaded, now.
     pub(super) fn fw_install_now(&mut self, ctx: &mut MeshCtx) -> String {
         match self.autoupdate.step {
@@ -246,24 +279,95 @@ impl Repeater {
                 }
             }
             Step::Load { .. } | Step::Get { .. } => format!("Error: not downloaded yet: {}", self.fw_line(ctx)),
+            _ if matches!(self.autoupdate.state, FwState::Paused { .. }) => {
+                format!("Error: not downloaded yet: {}", self.fw_line(ctx))
+            }
             _ => "Error: nothing downloaded: fw check first".into(),
         }
     }
 
+    /// Whether the currently open `self.ota` session belongs to this pull.
+    fn owns_ota_session(&self) -> bool {
+        self.autoupdate.resume.is_some_and(|r| self.ota.session_id() == Some(r.session))
+    }
+
+    /// Remember the open OTA session and next file offset so an interruption can resume from it.
+    fn record_resume(&mut self, offset: u32) {
+        if let Some(len) = self.autoupdate.loader.as_ref().filter(|l| l.started()).map(Loader::file_len)
+            && let Some(session) = self.ota.session_id()
+        {
+            let a = &mut self.autoupdate;
+            a.resume = Some(Resume {
+                file_id: a.file_id,
+                len,
+                counter: a.release.counter,
+                offset,
+                session,
+            });
+        }
+    }
+
+    /// Resume from `resume` if the offered file matches the open session, else start a new loader at 0.
+    fn prepare_loader(&mut self, id: u32, len: u32, counter: u32) -> u32 {
+        if let Some(r) = self.autoupdate.resume
+            && r.matches(id, len, counter, self.ota.session_id())
+            && self.autoupdate.loader.is_some()
+        {
+            return r.offset;
+        }
+        if self.owns_ota_session() {
+            self.ota.handle(&[REQ_TYPE_OTA_ABORT], FIRMWARE_VERSION);
+        }
+        self.autoupdate.resume = None;
+        self.autoupdate.resume_rounds = 0;
+        self.autoupdate.loader = Some(Loader::new(len, self.prefs.fw_channel));
+        0
+    }
+
     /// The check is over until `ms` from now (nothing to do, or it failed), saying `state`.
     fn auto_sleep(&mut self, ctx: &MeshCtx, ms: u64, state: FwState) {
-        if self.autoupdate.loader.is_some() && self.ota.busy() {
+        if self.owns_ota_session() {
             self.ota.handle(&[REQ_TYPE_OTA_ABORT], FIRMWARE_VERSION);
         }
         let a = &mut self.autoupdate;
         a.step = Step::Sleep;
         a.loader = None;
+        a.resume = None;
+        a.resume_rounds = 0;
         a.by_hand = None;
         a.peer = None;
         a.others.clear();
-        a.tag = 0;
+        a.tags.clear();
+        a.wait_ms = ANSWER_WAIT_MS;
         a.at = ctx.now.saturating_add(ms);
         a.state = state;
+    }
+
+    /// Keep an open mid-patch session and retry sooner to resume from its offset; falls back to
+    /// [`Self::auto_fail`] if there is nothing resumable or resume rounds are exhausted.
+    fn auto_pause(&mut self, ctx: &MeshCtx, why: String) {
+        let Some(r) = self.autoupdate.resume.filter(|_| {
+            self.owns_ota_session()
+                && self.autoupdate.loader.is_some()
+                && !self.ota.borrows_storage()
+                && self.autoupdate.resume_rounds < MAX_RESUME_ROUNDS
+        }) else {
+            return self.auto_fail(ctx, why);
+        };
+        self.autoupdate.resume_rounds += 1;
+        let retry = if self.prefs.fw_mode != mode::OFF || self.autoupdate.by_hand.is_some() {
+            fwstate::wall(ctx.current_time(), ctx.now, ctx.now + RESUME_RETRY_MS)
+        } else {
+            0
+        };
+        let a = &mut self.autoupdate;
+        a.step = Step::Sleep;
+        a.peer = None;
+        a.others.clear();
+        a.tags.clear();
+        a.tries = 0;
+        a.at = ctx.now.saturating_add(RESUME_RETRY_MS);
+        a.state = FwState::Paused { release: a.release.clone(), why, done: r.offset, total: r.len, retry };
     }
 
     /// Not now: tried again in an hour, if the node checks by itself.
@@ -303,7 +407,7 @@ impl Repeater {
             Step::Ask => self.lora_query(ctx),
             Step::Get { .. } if self.autoupdate.tries >= PIECE_TRIES => {
                 let peer = self.peer_name();
-                self.auto_fail(ctx, format!("{peer} stopped answering"));
+                self.auto_pause(ctx, format!("{peer} stopped answering"));
             }
             Step::Get { offset } => self.lora_get(ctx, offset),
             Step::Ready => {}
@@ -317,7 +421,9 @@ impl Repeater {
     }
 
     fn auto_check(&mut self, ctx: &mut MeshCtx) {
-        if self.ota.busy() {
+        if self.ota.busy() && !self.owns_ota_session() {
+            self.autoupdate.loader = None;
+            self.autoupdate.resume = None;
             self.autoupdate.at = ctx.now + BUSY_RETRY_MS;
             return;
         }
@@ -337,11 +443,12 @@ impl Repeater {
                     return self.auto_done(ctx, FwState::Skipped { release });
                 }
                 Offer::Ready { len, id, counter, version } if counter > q.counter => {
+                    let offset = self.prepare_loader(id, len, counter);
                     let a = &mut self.autoupdate;
-                    a.loader = Some(Loader::new(len, self.prefs.fw_channel));
-                    a.step = Step::Load { id, offset: 0 };
+                    a.file_id = id;
+                    a.step = Step::Load { id, offset };
                     a.release = fwstate::Release::new(&version, counter);
-                    a.state = FwState::Downloading { release: a.release.clone(), from: server, done: 0, total: len };
+                    a.state = FwState::Downloading { release: a.release.clone(), from: server, done: offset, total: len };
                     a.at = ctx.now;
                     a.fresh = false;
                     return;
@@ -393,16 +500,24 @@ impl Repeater {
             };
             let want = loader.want(offset);
             let Some(n) = store.read(id, offset, &mut buf[..want]) else {
-                // the store holds another file now: ask again
+                // the store holds another file now: ask again (keeping an open session to resume if the same file returns)
+                if !self.owns_ota_session() {
+                    self.autoupdate.loader = None;
+                }
                 self.autoupdate.step = Step::Sleep;
-                self.autoupdate.loader = None;
                 self.autoupdate.at = ctx.now + 60_000;
                 return;
             };
             match loader.feed(&mut self.ota, offset, &buf[..n]) {
-                Ok(Some(next)) => offset = next,
+                Ok(Some(next)) => {
+                    offset = next;
+                    self.record_resume(offset);
+                }
                 Ok(None) => return self.auto_loaded(ctx),
-                Err(why) => return self.auto_fail_manual(ctx, why.into()),
+                Err(why) => {
+                    self.record_resume(offset);
+                    return self.auto_fail_manual(ctx, why.into());
+                }
             }
         }
         self.autoupdate.step = Step::Load { id, offset };
@@ -414,6 +529,10 @@ impl Repeater {
 
     /// The whole update is in the session and checked: installed now, or when told.
     fn auto_loaded(&mut self, ctx: &mut MeshCtx) {
+        self.autoupdate.resume = None;
+        self.autoupdate.resume_rounds = 0;
+        self.autoupdate.tags.clear();
+        self.autoupdate.wait_ms = ANSWER_WAIT_MS;
         if self.prefs.fw_mode == mode::INSTALL || self.autoupdate.by_hand == Some(Hand::Update) {
             return self.auto_install(ctx, false);
         }
@@ -475,7 +594,7 @@ impl Repeater {
                 (0, false) => format!("{server}{} not heard lately", self.source_name()),
                 _ => format!("{server}no neighbour hands updates on (fw.serve)"),
             };
-            return self.auto_fail(ctx, why);
+            return self.auto_pause(ctx, why);
         };
         let Some(secret) = ctx.self_id.calc_shared_secret(&id.pub_key) else {
             return self.lora_next(ctx);
@@ -484,6 +603,7 @@ impl Repeater {
         a.peer = Some((id, secret));
         a.asked += 1;
         a.tries = 0;
+        a.tags.clear();
         self.lora_query(ctx);
     }
 
@@ -534,7 +654,7 @@ impl Repeater {
     }
 
     /// Send FW request `kind` to the neighbour, zero-hop, its answer due back the same way.
-    fn lora_send(&mut self, ctx: &mut MeshCtx, kind: u8, payload: &[u8]) -> bool {
+    fn lora_send(&mut self, ctx: &mut MeshCtx, kind: u8, payload: &[u8], piece: bool) -> bool {
         let Some((id, secret)) = self.autoupdate.peer else {
             return false;
         };
@@ -547,9 +667,9 @@ impl Repeater {
         };
         ctx.send_zero_hop(pkt, 0);
         let a = &mut self.autoupdate;
-        a.tag = tag;
+        a.tags.push(tag, ctx.now);
         a.tries += 1;
-        a.at = ctx.now + ANSWER_WAIT_MS;
+        a.at = ctx.now + fwshare::retry_wait_ms(a.wait_ms, a.tries, piece);
         true
     }
 
@@ -562,7 +682,7 @@ impl Repeater {
         if self.autoupdate.tries == 0 && !matches!(self.autoupdate.state, FwState::Fetching { .. }) {
             self.autoupdate.state = FwState::Asking { whom: self.peer_name() };
         }
-        if !self.lora_send(ctx, crate::fwshare::ANON_REQ_TYPE_FW_QUERY, &q.to_bytes()) {
+        if !self.lora_send(ctx, crate::fwshare::ANON_REQ_TYPE_FW_QUERY, &q.to_bytes(), false) {
             self.lora_next(ctx);
         }
     }
@@ -573,17 +693,20 @@ impl Repeater {
         let mut req = self.autoupdate.file_id.to_le_bytes().to_vec();
         req.extend_from_slice(&offset.to_le_bytes());
         req.push(len);
-        if !self.lora_send(ctx, crate::fwshare::ANON_REQ_TYPE_FW_GET, &req) {
-            self.auto_fail(ctx, "can't reach the neighbour".into());
+        if !self.lora_send(ctx, crate::fwshare::ANON_REQ_TYPE_FW_GET, &req, true) {
+            self.auto_pause(ctx, "can't reach the neighbour".into());
         }
     }
 
     /// The neighbour's answer (a RESPONSE from [`FW_PEER`]); false if it is not one awaited.
     pub(super) fn auto_update_answer(&mut self, ctx: &mut MeshCtx, data: &[u8]) -> bool {
-        if self.autoupdate.peer().is_none() || data.len() < 5 || read_u32(data, 0) != self.autoupdate.tag {
+        if self.autoupdate.peer().is_none() || data.len() < 5 {
             return false;
         }
-        self.autoupdate.tag = 0;
+        let Some(rtt) = self.autoupdate.tags.rtt(read_u32(data, 0), ctx.now) else {
+            return false;
+        };
+        self.autoupdate.tags.clear();
         self.autoupdate.tries = 0;
         let body = &data[5..];
         let peer = self.peer_name();
@@ -595,6 +718,7 @@ impl Repeater {
             }
             (Step::Ask, status::READY) if body.len() >= 13 => {
                 let len = read_u32(body, 0);
+                let id = read_u32(body, 4);
                 let counter = read_u32(body, 8);
                 let vlen = (body[12] as usize).min(body.len() - 13);
                 let release = fwstate::Release::new(&String::from_utf8_lossy(&body[13..13 + vlen]), counter);
@@ -602,13 +726,13 @@ impl Repeater {
                     self.auto_done(ctx, FwState::Skipped { release });
                     return true;
                 }
+                let offset = self.prepare_loader(id, len, counter);
                 let a = &mut self.autoupdate;
                 a.fresh = false;
-                a.file_id = read_u32(body, 4);
-                a.loader = Some(Loader::new(len, self.prefs.fw_channel));
-                a.state = FwState::Downloading { release: release.clone(), from: peer, done: 0, total: len };
+                a.file_id = id;
+                a.state = FwState::Downloading { release: release.clone(), from: peer, done: offset, total: len };
                 a.release = release;
-                self.lora_get(ctx, 0);
+                self.lora_get(ctx, offset);
             }
             (Step::Ask, status::FETCHING) => {
                 // asked again when it should have it; it asks its server already, so not by hand
@@ -622,14 +746,20 @@ impl Repeater {
             // it can't get updates now: the next neighbour
             (Step::Ask, _) => self.lora_next(ctx),
             (Step::Get { offset }, status::READY) if body.len() > 4 && read_u32(body, 0) == offset => {
+                self.autoupdate.wait_ms = fwshare::adapt_wait_ms(self.autoupdate.wait_ms, rtt);
+                self.autoupdate.resume_rounds = 0;
                 self.lora_piece(ctx, offset, &body[4..]);
             }
             (Step::Get { .. }, status::CHANGED) => {
-                // the neighbour holds another file now: start over with it
-                self.autoupdate.loader = None;
+                // the neighbour holds another file now (or restarted): ask again, keeping any
+                // open session so we resume if it offers the same delta again
+                if !self.owns_ota_session() {
+                    self.autoupdate.loader = None;
+                    self.autoupdate.resume = None;
+                }
                 self.lora_query(ctx);
             }
-            (Step::Get { .. }, _) => self.auto_fail(ctx, format!("{peer} could not send the update")),
+            (Step::Get { .. }, _) => self.auto_pause(ctx, format!("{peer} could not send the update")),
             _ => {}
         }
         true
@@ -653,9 +783,13 @@ impl Repeater {
                 if let FwState::Downloading { done, .. } = &mut a.state {
                     *done = next;
                 }
+                self.record_resume(next);
             }
             Ok(None) => self.auto_loaded(ctx),
-            Err(why) => self.auto_fail_manual(ctx, why.into()),
+            Err(why) => {
+                self.record_resume(offset);
+                self.auto_fail_manual(ctx, why.into());
+            }
         }
     }
 

@@ -82,6 +82,8 @@ pub enum FwState {
     /// `whom` is fetching the update from its server; asked again shortly.
     Fetching { whom: String },
     Downloading { release: Release, from: String, done: u32, total: u32 },
+    /// Download paused mid-transfer: keeps progress and tries again at `retry` (0 = not by itself).
+    Paused { release: Release, why: String, done: u32, total: u32, retry: u32 },
     /// Downloaded and checked: `fw install` installs it.
     Ready { release: Release, len: u32 },
     /// Downloaded; installs once the neighbour loading an update from this node has its copy.
@@ -107,6 +109,12 @@ impl FwState {
             Self::Fetching { whom } => format!("{whom} is fetching the update"),
             Self::Downloading { release, from, done, total } => {
                 format!("downloading {release} from {from}: {} of {} KB", done / 1024, total.div_ceil(1024))
+            }
+            Self::Paused { why, done, total, retry: 0, .. } => {
+                format!("paused {} of {} KB: {why}", done / 1024, total.div_ceil(1024))
+            }
+            Self::Paused { why, done, total, retry, .. } => {
+                format!("paused {} of {} KB: {why}; next try {}", done / 1024, total.div_ceil(1024), hm(*retry))
             }
             Self::Ready { release, len } => format!("{release} ready ({} KB): fw install", len.div_ceil(1024)),
             Self::Held { release } => format!("{release} ready: installs once a neighbour has its copy"),
@@ -169,6 +177,14 @@ mod tests {
         );
         assert_eq!(FwState::Ready { release: r.clone(), len: 65_578 }.line(), "0.8.4 #47 ready (65 KB): fw install");
         assert_eq!(FwState::Failed { why: "PKIO stopped answering".into(), retry: t }.line(), "failed: PKIO stopped answering; next try 16:13");
+        assert_eq!(
+            FwState::Paused { release: r.clone(), why: "PKIO stopped answering".into(), done: 103_424, total: 125_952, retry: t }.line(),
+            "paused 101 of 123 KB: PKIO stopped answering; next try 16:13"
+        );
+        assert_eq!(
+            FwState::Paused { release: r.clone(), why: "PKIO stopped answering".into(), done: 103_424, total: 125_952, retry: 0 }.line(),
+            "paused 101 of 123 KB: PKIO stopped answering"
+        );
         assert_eq!(FwState::Failed { why: "x".into(), retry: 0 }.line(), "failed: x");
         assert_eq!(trial_line(30, "0.8.3-dev.1 #45"), "on trial, kept in 1 min (fw rollback: back to 0.8.3-dev.1 #45)");
         assert_eq!(Release::new("", 45).to_string(), "#45");

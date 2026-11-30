@@ -116,7 +116,7 @@ impl Repeater {
         self.reply_path = Some((path_len, path));
         reply.extend_from_slice(&tag.to_le_bytes());
         let nonce: [u8; NONCE_LEN] = nonce.try_into().unwrap();
-        if !self.timeserve.limiter.allow(ctx.current_time()) || self.timeserve.waiting.len() >= MAX_WAITING {
+        if !self.timeserve.limiter.allow(ctx.now) || self.timeserve.waiting.len() >= MAX_WAITING {
             reply.push(status::BUSY);
             reply.extend_from_slice(&BUSY_RETRY_SECS.to_le_bytes());
             return true;
