@@ -275,6 +275,7 @@ impl CompanionPrefs {
         let _ = writeln!(s, "time_sync={}", self.time_sync);
         let _ = writeln!(s, "time_keys={}", crate::prefs::join_keys(&self.time_keys));
         let _ = writeln!(s, "time_gateway={}", self.time_gateway);
+        let _ = writeln!(s, "buzzer_quiet={}", b(self.buzzer_quiet));
         let _ = writeln!(s, "screen={}", self.screen_mode);
         let _ = writeln!(s, "led={}", b(self.led_enabled));
         s
@@ -356,6 +357,7 @@ impl CompanionPrefs {
                 "time_sync" => p.time_sync = crate::timesync::Mode::from_code(u8v()).code(),
                 "time_keys" => p.time_keys = crate::prefs::parse_keys(v).unwrap_or_default(),
                 "time_gateway" => p.time_gateway = v.into(),
+                "buzzer_quiet" => p.buzzer_quiet = flag(),
                 "screen" => p.screen_mode = ScreenMode::from_code(u8v()).code(),
                 "led" => p.led_enabled = flag(),
                 _ => {}
