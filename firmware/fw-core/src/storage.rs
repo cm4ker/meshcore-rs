@@ -18,6 +18,8 @@
 
 mod clock;
 mod lend;
+#[cfg(test)]
+mod blob_read_tests;
 
 pub use lend::{Before, Mount};
 
@@ -244,25 +246,28 @@ impl<F: NorFlash> Store<F> {
 
     // ------------------------------------------------------------ small blobs
 
-    /// (seq, data) of a valid record in one sector.
-    fn read_slot(&mut self, addr: u32) -> Option<(u32, Vec<u8>)> {
-        let hdr: [u8; HEADER] = self.read_words(addr)?;
+    /// (seq, data) of a valid record; distinguish unreadable from absent or corrupt.
+    fn read_slot(&mut self, addr: u32) -> Result<Option<(u32, Vec<u8>)>, ()> {
+        let hdr: [u8; HEADER] = self.read_words(addr).ok_or(())?;
         let word = |i: usize| u32::from_le_bytes(hdr[i * 4..i * 4 + 4].try_into().unwrap());
         if word(0) != MAGIC {
-            return None;
+            return Ok(None);
         }
         let (seq, len, crc) = (word(1), word(2) as usize, word(3));
         if len > SECTOR as usize - HEADER {
-            return None;
+            return Ok(None);
         }
-        let data = self.read_chunked(addr + HEADER as u32, len)?;
-        (crc32(&data) == crc).then_some((seq, data))
+        let data = self.read_chunked(addr + HEADER as u32, len).ok_or(())?;
+        Ok((crc32(&data) == crc).then_some((seq, data)))
     }
 
     /// Newest record among a blob's two sectors at `addr`, and the sector it is in.
     fn newest(&mut self, addr: [u32; 2]) -> (Option<(u32, Vec<u8>)>, u32) {
-        let a = self.read_slot(addr[0]);
-        let b = self.read_slot(addr[1]);
+        // Preserve the existing read-only fallback to whichever slot can be read.
+        Self::choose_slot(self.read_slot(addr[0]).ok().flatten(), self.read_slot(addr[1]).ok().flatten())
+    }
+
+    fn choose_slot(a: Option<(u32, Vec<u8>)>, b: Option<(u32, Vec<u8>)>) -> (Option<(u32, Vec<u8>)>, u32) {
         match (a, b) {
             (Some(a), Some(b)) => {
                 if b.0 > a.0 { (Some(b), 1) } else { (Some(a), 0) }
@@ -277,7 +282,10 @@ impl<F: NorFlash> Store<F> {
         if data.len() > SECTOR as usize - HEADER {
             return false;
         }
-        let (cur, cur_slot) = self.newest(addr);
+        // An unreadable slot may contain the latest good copy. Do not select it for
+        // erasure based on an incomplete comparison of the pair.
+        let (Ok(a), Ok(b)) = (self.read_slot(addr[0]), self.read_slot(addr[1])) else { return false };
+        let (cur, cur_slot) = Self::choose_slot(a, b);
         let seq = cur.map(|(s, _)| s.wrapping_add(1)).unwrap_or(1);
         let target = addr[1 - cur_slot as usize];
         let hdr = slot_header(seq, data);
