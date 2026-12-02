@@ -1409,19 +1409,22 @@ impl Companion {
 
     // ----------------------------------------------------------- app delivery
 
-    fn add_to_offline_queue(&mut self, frame: &[u8]) {
+    /// Queue a frame for the app; `false` means the queue was full of direct messages and it was
+    /// dropped (the caller must not ACK it).
+    fn add_to_offline_queue(&mut self, frame: &[u8]) -> bool {
         if self.offline_queue.len() >= OFFLINE_QUEUE_SIZE {
             // make room by dropping the oldest channel message; keep direct messages
             let is_channel = |f: &Vec<u8>| {
                 matches!(f[0], RESP_CODE_CHANNEL_MSG_RECV | RESP_CODE_CHANNEL_MSG_RECV_V3 | RESP_CODE_CHANNEL_DATA_RECV)
             };
             let Some(pos) = self.offline_queue.iter().position(is_channel) else {
-                return;
+                return false;
             };
             self.offline_queue.remove(pos);
         }
         self.offline_queue.push_back(frame.to_vec());
         self.write_frame(&[PUSH_CODE_MSG_WAITING]);
+        true
     }
 
     #[cold]
@@ -1512,7 +1515,9 @@ impl Companion {
         self.heard.truncate(HEARD_NODES);
     }
 
-    fn queue_message(&mut self, idx: usize, txt_type: u8, pkt: &Packet, sender_timestamp: u32, extra: &[u8], text: &[u8]) {
+    fn queue_message(
+        &mut self, idx: usize, txt_type: u8, pkt: &Packet, sender_timestamp: u32, extra: &[u8], text: &[u8],
+    ) -> bool {
         let mut f = Vec::with_capacity(MAX_FRAME_SIZE);
         if self.app_target_ver >= 3 {
             f.extend_from_slice(&[RESP_CODE_CONTACT_MSG_RECV_V3, pkt.snr as u8, 0, 0]);
@@ -1526,7 +1531,7 @@ impl Companion {
         f.extend_from_slice(extra);
         let n = text.len().min(MAX_FRAME_SIZE - f.len());
         f.extend_from_slice(&text[..n]);
-        self.add_to_offline_queue(&f);
+        self.add_to_offline_queue(&f)
     }
 
     fn mark_connection_active(&mut self, ctx: &MeshCtx, idx: usize) {
@@ -1812,7 +1817,9 @@ impl MeshApp for Companion {
                 TXT_TYPE_PLAIN => {
                     self.contacts[idx].lastmod = ctx.current_time();
                     self.mark_connection_active(ctx, idx);
-                    self.queue_message(idx, TXT_TYPE_PLAIN, pkt, sender_timestamp, &[], text);
+                    if !self.queue_message(idx, TXT_TYPE_PLAIN, pkt, sender_timestamp, &[], text) {
+                        return; // not queued: no ACK, the sender must retry
+                    }
                     self.note_message(self.contacts[idx].name_lossy(), text, ctx.current_time());
 
                     // truncated hash of timestamp + text + sender key proves receipt
@@ -1862,13 +1869,15 @@ impl MeshApp for Companion {
                     }
                 }
                 TXT_TYPE_SIGNED_PLAIN if len >= 9 => {
+                    let text = c_str(&data[9..]);
+                    self.contacts[idx].lastmod = ctx.current_time();
+                    self.mark_connection_active(ctx, idx);
+                    if !self.queue_message(idx, TXT_TYPE_SIGNED_PLAIN, pkt, sender_timestamp, &data[5..9], text) {
+                        return; // not queued: no ACK and no sync cursor
+                    }
                     let c = &mut self.contacts[idx];
                     c.sync_since = c.sync_since.max(sender_timestamp);
-                    c.lastmod = ctx.current_time();
-                    self.mark_connection_active(ctx, idx);
                     self.mark_contacts_dirty(ctx); // sync_since changed
-                    let text = c_str(&data[9..]);
-                    self.queue_message(idx, TXT_TYPE_SIGNED_PLAIN, pkt, sender_timestamp, &data[5..9], text);
                     self.note_message(self.contacts[idx].name_lossy(), text, ctx.current_time());
 
                     // hash of timestamp + flags + prefix + text + OUR key
