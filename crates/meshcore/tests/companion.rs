@@ -607,6 +607,71 @@ fn manual_add_reports_new_adverts_without_adding() {
     assert_eq!(a.app.num_contacts(), 2);
 }
 
+fn anonymous_request_contact(m: &mut Mesh<Companion>, key: &[u8; 32]) -> Vec<u8> {
+    let mut request = vec![CMD_SEND_ANON_REQ];
+    request.extend_from_slice(key);
+    request.push(REQ_TYPE_GET_STATUS);
+    assert_eq!(cmd(m, &request)[0][0], RESP_CODE_SENT);
+    assert!(m.app.lookup_contact(key).unwrap() < MAX_ANON_CONTACTS);
+    let query = [CMD_GET_CONTACT_BY_KEY].iter().copied().chain(*key).collect::<Vec<_>>();
+    cmd(m, &query).remove(0)
+}
+
+#[test]
+fn manual_contact_add_promotes_anonymous_request_contact() {
+    let mut a = companion(1, "Alice");
+    let key = *LocalIdentity::from_seed(&[2; 32]).pub_key();
+    let mut add = anonymous_request_contact(&mut a, &key);
+    assert_eq!(a.app.num_contacts(), 0);
+    add[0] = CMD_ADD_UPDATE_CONTACT;
+    add[33] = ADV_TYPE_CHAT;
+    add[34] = 1; // favourite
+    add[35] = 2;
+    add[36..38].copy_from_slice(&[0xAA, 0xBB]);
+    add[100..103].copy_from_slice(b"Bob");
+    assert_eq!(cmd(&mut a, &add), vec![vec![RESP_CODE_OK]]);
+
+    assert_eq!(a.app.num_contacts(), 1, "the added contact must leave the transient slots");
+    assert!(a.app.lookup_contact(&key).unwrap() >= MAX_ANON_CONTACTS, "no transient duplicate remains");
+    let list = cmd(&mut a, &[CMD_GET_CONTACTS]);
+    assert_eq!(only(&list, RESP_CODE_CONTACT).len(), 1);
+
+    let mut restored = companion(3, "Restored");
+    restored.app.contacts_load(&a.app.contacts_serialize());
+    assert_eq!(restored.app.num_contacts(), 1);
+    let c = &restored.app.contacts()[0];
+    assert_eq!(c.id.pub_key, key);
+    assert_eq!(c.name_lossy(), "Bob");
+    assert!(c.is_favourite());
+    assert_eq!(c.out_path_len, 2);
+    assert_eq!(&c.out_path[..2], &[0xAA, 0xBB]);
+}
+
+#[test]
+fn failed_contact_promotion_preserves_the_transient_contact() {
+    let mut a = companion(1, "Alice");
+    let key = *LocalIdentity::from_seed(&[2; 32]).pub_key();
+    let before = anonymous_request_contact(&mut a, &key);
+    for i in 0..MAX_CONTACTS {
+        let mut id = [0x55; 32];
+        id[..4].copy_from_slice(&(i as u32).to_le_bytes());
+        let mut c = ContactInfo::new(Identity::new(id));
+        c.adv_type = ADV_TYPE_CHAT;
+        assert!(a.app.add_contact(c));
+    }
+    let saved = a.app.contacts_serialize();
+    let mut add = before.clone();
+    add[0] = CMD_ADD_UPDATE_CONTACT;
+    add[33] = ADV_TYPE_CHAT;
+    add[100..103].copy_from_slice(b"Bob");
+    assert_eq!(cmd(&mut a, &add), vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+    assert_eq!(a.app.num_contacts(), MAX_CONTACTS);
+    assert_eq!(a.app.contacts_serialize(), saved);
+    assert!(a.app.lookup_contact(&key).unwrap() < MAX_ANON_CONTACTS);
+    let query = [CMD_GET_CONTACT_BY_KEY].iter().copied().chain(key).collect::<Vec<_>>();
+    assert_eq!(cmd(&mut a, &query), vec![before], "failed promotion must not mutate the transient entry");
+}
+
 #[test]
 fn offline_queue_drops_channel_messages_first() {
     let mut air = Air::new();

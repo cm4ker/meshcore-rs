@@ -258,6 +258,22 @@ impl Companion {
             CMD_ADD_UPDATE_CONTACT if len > 1 + 32 + 2 => {
                 let mut last_mod = ctx.current_time(); // if not in the frame
                 match self.lookup_contact(&frame[1..33]) {
+                    Some(idx) if idx < MAX_ANON_CONTACTS && frame[33] != ADV_TYPE_NONE => {
+                        // Anonymous requests leave a transient slot, which is not listed or saved.
+                        // Allocate the real contact before releasing it, so a full table loses nothing.
+                        let mut c = self.contacts[idx].clone();
+                        update_contact_from_frame(&mut c, &mut last_mod, frame);
+                        c.lastmod = last_mod;
+                        c.rt_pending = c.has_out_path();
+                        if self.add_contact(c) {
+                            self.clear_peer_path_state(idx, false);
+                            self.remove_contact(idx);
+                            self.mark_contacts_dirty(ctx);
+                            self.write_ok();
+                        } else {
+                            self.write_err(ERR_CODE_TABLE_FULL);
+                        }
+                    }
                     Some(idx) => {
                         let before = (self.contacts[idx].out_path_len, self.contacts[idx].out_path);
                         update_contact_from_frame(&mut self.contacts[idx], &mut last_mod, frame);
