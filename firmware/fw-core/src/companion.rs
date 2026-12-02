@@ -73,6 +73,26 @@ const GPS_TIME_SYNC_MS: u64 = 30 * 60 * 1000;
 /// Telemetry answers with sensor readings at most this old.
 pub const SENSOR_INTERVAL_MS: u64 = 15_000;
 
+/// A failed contact snapshot stays pending, with the same write interval as normal saves.
+#[derive(Default)]
+struct ContactSave {
+    pending: bool,
+    last_attempt: u64,
+}
+
+impl ContactSave {
+    fn poll(&mut self, now: u64, force: bool, save: impl FnOnce() -> bool) {
+        if self.pending && (now >= self.last_attempt.saturating_add(CONTACTS_SAVE_INTERVAL_MS) || force) {
+            self.last_attempt = now;
+            self.pending = !save();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "companion/contact_save_tests.rs"]
+mod contact_save_tests;
+
 /// Board-specific hardware around the radio.
 // Only used generically (never as `dyn`), so the futures' `Send`-ness does not matter.
 #[allow(async_fn_in_trait)]
@@ -581,8 +601,7 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
     let mut next_sensors = 0u64;
     let mut next_clock_save = now_ms() + CLOCK_SAVE_INTERVAL_MS;
     let mut last_clock = mesh.ctx.current_time();
-    let mut contacts_pending = false;
-    let mut last_contacts_save = 0u64;
+    let mut contact_save = ContactSave::default();
     let mut reboot_at: Option<u64> = None;
     let confirm_at = now_ms() + TRIAL_HEALTHY_MS;
     mesh.app.board.fw_trial_until = in_trial.then_some(confirm_at);
@@ -921,14 +940,10 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
         if let Some(prv) = fx.save_identity {
             save_identity(&store, &prv);
         }
-        contacts_pending |= fx.save_contacts;
-        if contacts_pending && (now >= last_contacts_save + CONTACTS_SAVE_INTERVAL_MS || fx.reboot || fx.power_off) {
-            contacts_pending = false;
-            last_contacts_save = now;
-            if let Some(s) = &store {
-                s.borrow_mut().comp_log_append(&mesh.app.contacts_serialize());
-            }
-        }
+        contact_save.pending |= fx.save_contacts;
+        contact_save.poll(now, fx.reboot || fx.power_off, || {
+            store.as_ref().is_none_or(|s| s.borrow_mut().comp_log_append(&mesh.app.contacts_serialize()))
+        });
         if let Some(params) = fx.apply_radio
             && radio.apply_params(params).is_ok()
         {
@@ -996,7 +1011,7 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
             next_slot_poll = now + 5000;
             // the storage back in the slot: the firmware to go back to is gone
             if platform.poll_slot(mesh.app.ota.busy()) {
-                contacts_pending = true;
+                contact_save.pending = true;
                 mesh.app.board.fw_rollback = false;
             }
         }
