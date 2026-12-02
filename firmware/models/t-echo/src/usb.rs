@@ -54,6 +54,7 @@ pub async fn rx_task(mut rx: Receiver<'static, UsbDriver>, control: ControlChang
                 }
             }
             Either::First(Err(_)) => {
+                parser.reset(); // the next connection must not complete this one's partial frame
                 dtr = false;
                 rx.wait_connection().await
             }
@@ -63,6 +64,9 @@ pub async fn rx_task(mut rx: Receiver<'static, UsbDriver>, control: ControlChang
             Either::Second(()) => {
                 let was = core::mem::replace(&mut dtr, control.dtr());
                 USB_HOST.store(dtr, Ordering::Relaxed);
+                if was && !dtr {
+                    parser.reset(); // closing the port also ends the framing session
+                }
                 if was && !dtr && rx.line_coding().data_rate() == 1200 {
                     enter_bootloader();
                 }
