@@ -89,6 +89,16 @@ const PA_TABLE_LF: [(u8, u8, i8); 32] = [
 /// CAD detection peak by SF for 2 symbols (RadioLib reference values).
 const CAD_DET_PEAK: [u8; 8] = [56, 56, 56, 58, 58, 60, 64, 68];
 
+#[cfg(test)]
+#[path = "lr2021/cad_tests.rs"]
+mod cad_tests;
+
+fn cad_timeout_ms(params: RadioParams) -> u64 {
+    // Two configured CAD symbols, with a third symbol and a fixed startup/processing margin.
+    // At SF12/BW31.25 even the two symbols alone take longer than 200 ms.
+    (3.0 * params.symbol_ms()) as u64 + 20
+}
+
 fn bw_code(bw_khz: f32) -> u8 {
     // (bandwidth, LoRa modulation code) - nearest match
     const TABLE: [(f32, u8); 12] = [
@@ -489,10 +499,11 @@ impl<SPI: SpiBus, OUT: OutputPin, IN: InputPin, IRQ: IrqPin> LoraRadio for Lr202
         self.set_irq(IRQ_CAD_DETECTED | IRQ_CAD_DONE)?;
         self.clear_irq(IRQ_ALL)?;
         self.write(CMD_SET_LORA_CAD, &[])?;
-        let _ = with_timeout(Duration::from_millis(200), self.irq.wait_high()).await;
+        let _ = with_timeout(Duration::from_millis(cad_timeout_ms(self.params)), self.irq.wait_high()).await;
         let irq = self.irq_status()?;
         self.start_rx()?;
-        Ok(irq & IRQ_CAD_DETECTED != 0)
+        // A timeout or an unrelated interrupt cannot establish a clear channel.
+        Ok(irq & IRQ_CAD_DONE == 0 || irq & IRQ_CAD_DETECTED != 0)
     }
 
     async fn reset_agc(&mut self) -> Result<(), Error> {
