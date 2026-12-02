@@ -111,6 +111,10 @@ pub struct Store<F> {
     overflow: Option<(u32, u32)>,
     /// Ring log write position (offset in the partition) and next sequence number.
     log_head: Option<(u32, u32)>,
+    /// Newest complete log record (header offset, aligned end), protected while appending.
+    log_latest: Option<(u32, u32)>,
+    /// A final marker write failed and could not yet be read back; block further appends.
+    log_commit: Option<(u32, u32)>,
     /// The adverts in a ring ([`RING_SECTORS`]) rather than the table.
     ring: bool,
     /// The slot the ring's next advert goes to, once found.
@@ -153,7 +157,7 @@ impl<F: NorFlash> Store<F> {
     /// the platform has one (ignored if smaller than [`MIN_COMPANION_SIZE`]).
     pub fn with_regions(flash: F, data: (u32, u32), companion: Option<(u32, u32)>) -> Self {
         let comp = companion.filter(|&(_, len)| len >= MIN_COMPANION_SIZE);
-        Self { flash, base: data.0, size: data.1, data_first: 0, comp, overflow: None, log_head: None, ring: false, ring_head: None, lending: None }
+        Self { flash, base: data.0, size: data.1, data_first: 0, comp, overflow: None, log_head: None, log_latest: None, log_commit: None, ring: false, ring_head: None, lending: None }
     }
 
     /// Start the data region at this blob, leaving earlier blobs unmapped.
@@ -382,6 +386,8 @@ impl<F: NorFlash> Store<F> {
             return self.write_rescue(&[]);
         }
         self.log_head = None;
+        self.log_latest = None;
+        self.log_commit = None;
         self.ring_head = None;
         match self.comp {
             Some((base, size)) => self.flash.erase(base, base + size).is_ok(),
@@ -451,6 +457,7 @@ impl<F: NorFlash> Store<F> {
         let mut latest = None;
         for (_, addr, len, crc) in found {
             if self.flash_crc32(addr + HEADER as u32, len).ok_or(())? == crc {
+                self.log_latest = Some((addr, addr + (HEADER as u32 + len).next_multiple_of(4)));
                 latest = Some((addr + HEADER as u32, len));
                 break;
             }
@@ -469,6 +476,20 @@ impl<F: NorFlash> Store<F> {
         self.comp_log_append_stream(data.len() as u32, crc32(data), |s, at| s.write_chunked(at, data))
     }
 
+    fn resolve_log_commit(&mut self) -> bool {
+        let Some((addr, end)) = self.log_commit else {
+            return true;
+        };
+        let Some(magic) = self.read_words::<4>(addr) else {
+            return false;
+        };
+        if magic == LOG_MAGIC.to_le_bytes() {
+            self.log_latest = Some((addr, end));
+        }
+        self.log_commit = None;
+        true
+    }
+
     /// Append a `len`-byte snapshot with precomputed `crc` to the unlent ring log, letting
     /// `write_body` stream its payload to the data address without a full RAM copy.
     pub(super) fn comp_log_append_stream(
@@ -477,6 +498,9 @@ impl<F: NorFlash> Store<F> {
         let Some((start, end)) = self.log_range() else {
             return false;
         };
+        if !self.resolve_log_commit() {
+            return false;
+        }
         if self.log_head.is_none() && self.unlent_log_latest_span().is_err() {
             return false;
         }
@@ -485,8 +509,43 @@ impl<F: NorFlash> Store<F> {
         if total > (end - start) / 2 {
             return false; // must leave room for the previous snapshot
         }
+        // When only two snapshots fit, sharing their boundary sector can leave no safe
+        // place for the next one after wrapping. Keep large records sector-aligned.
+        if total > (end - start) / 3 {
+            addr = addr.next_multiple_of(SECTOR);
+        }
         if addr + total > end {
             addr = start;
+        }
+        if addr % SECTOR != 0 {
+            let Some(hdr) = self.read_words::<HEADER>(addr) else {
+                return false;
+            };
+            // A restart may find a torn, uncommitted header after the last known record.
+            // Do not program over its cleared bits or erase the sector holding that record.
+            if hdr.iter().any(|&b| b != 0xFF) {
+                addr = addr.next_multiple_of(SECTOR);
+                if addr + total > end {
+                    addr = start;
+                }
+            }
+        }
+        if let Some((good_start, good_end)) = self.log_latest {
+            // Writes start at addr; erasing later sectors also touches the tail past the
+            // new record. Neither may overlap the last complete snapshot. Cache its span
+            // rather than rescanning its CRC on every save, including repeated failures.
+            let safe = |at: u32| {
+                at + total <= end && (at >= good_end || (at + total).next_multiple_of(SECTOR) <= good_start)
+            };
+            if !safe(addr) {
+                let Some(next) = [good_end.next_multiple_of(SECTOR), start].into_iter().find(|&at| safe(at)) else {
+                    // Legacy unaligned records can already split the log into two gaps
+                    // too short for this snapshot. Keep that copy until a smaller save
+                    // fits; repairing it in place would require another durable copy.
+                    return false;
+                };
+                addr = next;
+            }
         }
         // erase every sector the record enters from its start
         let mut s = addr.next_multiple_of(SECTOR);
@@ -504,8 +563,23 @@ impl<F: NorFlash> Store<F> {
         hdr[4..8].copy_from_slice(&seq.to_le_bytes());
         hdr[8..12].copy_from_slice(&len.to_le_bytes());
         hdr[12..].copy_from_slice(&crc.to_le_bytes());
-        self.log_head = Some((addr + total, seq.wrapping_add(1)));
-        self.write_chunked(addr, &hdr) && write_body(self, addr + HEADER as u32)
+        // Keep the existing format, but publish its magic only after the metadata and body.
+        // Otherwise a torn length can make the scanner skip a later successful append.
+        let body_saved = self.write_chunked(addr + 4, &hdr[4..]) && write_body(self, addr + HEADER as u32);
+        let saved = body_saved && self.write_chunked(addr, &hdr[..4]);
+        if saved {
+            self.log_latest = Some((addr, addr + total));
+        } else if body_saved {
+            // Err may arrive after the complete marker reached flash. Protect that newer
+            // copy too; if the read also fails, no retry may erase either possible copy.
+            self.log_commit = Some((addr, addr + total));
+            let _ = self.resolve_log_commit();
+        }
+        // An uncommitted header makes log_scan jump to a sector boundary. Put the retry on
+        // one too, beyond any partially written body, instead of hiding it in this sector.
+        let next = if saved { addr + total } else { (addr + total).next_multiple_of(SECTOR) };
+        self.log_head = Some((next, seq.wrapping_add(1)));
+        saved
     }
 
     // ------------------------------------------------------------ adverts
@@ -859,11 +933,22 @@ mod tests {
     enum WriteFault {
         Body { slot: u32, written: usize },
         Commit { slot: u32 },
+        At { offset: u32, written: usize },
+        NextBody { written: usize },
     }
 
     struct FaultFlash {
         ram: RamFlash,
         fail: Option<WriteFault>,
+        fail_read: Option<u32>,
+        fail_erase: bool,
+        read_bytes: usize,
+    }
+
+    impl FaultFlash {
+        fn new(ram: RamFlash) -> Self {
+            Self { ram, fail: None, fail_read: None, fail_erase: false, read_bytes: 0 }
+        }
     }
 
     impl ErrorType for FaultFlash {
@@ -874,6 +959,10 @@ mod tests {
         const READ_SIZE: usize = RamFlash::READ_SIZE;
 
         fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+            self.read_bytes += bytes.len();
+            if self.fail_read == Some(offset) {
+                return Err(NorFlashErrorKind::Other);
+            }
             self.ram.read(offset, bytes)
         }
 
@@ -887,6 +976,11 @@ mod tests {
         const ERASE_SIZE: usize = RamFlash::ERASE_SIZE;
 
         fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+            if core::mem::take(&mut self.fail_erase) {
+                // A failed erase may already have changed part of its destination.
+                self.ram.0[from as usize..(from + SECTOR / 2) as usize].fill(0xFF);
+                return Err(NorFlashErrorKind::Other);
+            }
             self.ram.erase(from, to)
         }
 
@@ -895,6 +989,8 @@ mod tests {
             let written = match self.fail {
                 Some(WriteFault::Body { slot, written }) if (offset..end).contains(&(slot + 4)) => written,
                 Some(WriteFault::Commit { slot }) if offset == slot && bytes.len() == 4 => 0,
+                Some(WriteFault::At { offset: at, written }) if offset == at => written,
+                Some(WriteFault::NextBody { written }) if bytes.len() == 256 => written,
                 _ => return self.ram.write(offset, bytes),
             };
             self.fail = None;
@@ -1129,11 +1225,284 @@ mod tests {
         store
     }
 
+    fn fault_t096(flash: FaultFlash) -> Store<FaultFlash> {
+        let mut store = Store::with_regions(flash, (0x90000, 0x2000), Some((0x9C000, MIN_COMPANION_SIZE)))
+            .with_companion_ring();
+        assert!(matches!(store.mount(), Mount::Fresh | Mount::Ready));
+        store
+    }
+
+    fn check_contact_log_retry(stage: u32, written: usize, reopen: bool, at_end: bool) {
+        let mut store = fault_ring(FaultFlash::new(lending_flash()));
+        if at_end {
+            // An append at the last sector, as after earlier snapshots filled the ring.
+            let end = store.log_range().unwrap().1;
+            store.log_head = Some((end - SECTOR, 20));
+        }
+        let old = [0x11; 64];
+        assert!(store.comp_log_append(&old));
+        let failed_at = store.log_head.unwrap().0;
+        let old_at = failed_at - (HEADER + old.len()) as u32;
+        let failed = if at_end { vec![0x33; SECTOR as usize - 2 * HEADER - old.len()] } else { vec![0x33; 64] };
+        store.flash().fail = Some(WriteFault::At { offset: failed_at + stage, written });
+        assert!(!store.comp_log_append(&failed));
+        assert!(store.flash().fail.is_none());
+        // An error may arrive after all four commit bytes reached flash: that new record is valid.
+        let before_retry = if stage == 0 && written == 4 { &failed[..] } else { &old[..] };
+        assert_eq!(store.comp_log_latest().as_deref(), Some(before_retry));
+        assert_eq!(store.read_chunked(old_at + HEADER as u32, old.len()).as_deref(), Some(&old[..]));
+        if reopen {
+            store = fault_ring(store.flash);
+            assert_eq!(store.comp_log_latest().as_deref(), Some(before_retry));
+        }
+
+        // Different bits prevent a retry from succeeding accidentally over partially programmed data.
+        let retry = [0x55; 96];
+        assert!(store.comp_log_append(&retry));
+        assert_eq!(store.comp_log_latest().as_deref(), Some(&retry[..]), "stage={stage}, written={written}, reopen={reopen}, end={at_end}");
+        let mut remounted = fault_ring(store.flash);
+        assert_eq!(remounted.comp_log_latest().as_deref(), Some(&retry[..]));
+    }
+
+    #[test]
+    fn contact_log_repeated_failed_wraps_preserve_full_t096_snapshot() {
+        for reopen in [false, true] {
+            let mut store = fault_t096(FaultFlash::new(RamFlash(vec![0xFF; 0xD5000])));
+            let old = contacts(350);
+            let mut changed = old.clone();
+            changed[32] = b'X';
+            assert!(store.comp_log_append(&old));
+            assert_eq!(store.log_range().unwrap().1 - store.log_range().unwrap().0, 36 * SECTOR);
+            // Two maximum snapshots fit, but the next attempt wraps into the last good one.
+            for attempt in 0..8 {
+                store.flash().fail = Some(WriteFault::NextBody { written: 64 });
+                assert!(!store.comp_log_append(&changed));
+                assert!(store.flash().fail.is_none());
+                assert!(store.comp_log_latest().as_deref() == Some(old.as_slice()), "attempt={attempt}, reopen={reopen}");
+                if reopen {
+                    store = fault_t096(store.flash);
+                    assert!(store.comp_log_latest().as_deref() == Some(old.as_slice()));
+                }
+            }
+            assert!(store.comp_log_append(&changed));
+            let mut store = fault_t096(store.flash);
+            assert_eq!(store.comp_log_latest(), Some(changed));
+        }
+    }
+
+    #[test]
+    fn contact_log_refuses_wrap_that_would_erase_the_latest_unaligned_header() {
+        for (ring, count) in [(false, 216), (true, 350)] {
+            let mount = |flash| {
+                let store = Store::with_regions(flash, (0, COMP_AT), Some((COMP_AT, MIN_COMPANION_SIZE)));
+                if ring { store.with_companion_ring() } else { store }
+            };
+            let mut store = mount(FaultFlash::new(lending_flash()));
+            let old = contacts(count);
+            let total = (HEADER + old.len()).next_multiple_of(4) as u32;
+            let start = store.log_range().unwrap().0;
+            // Seed two compact legacy records: the second header shares a sector with
+            // the first body. Neither gap can hold another full snapshot safely.
+            for seq in 1u32..=2 {
+                let at = start + (seq - 1) * total;
+                let hdr = [LOG_MAGIC.to_le_bytes(), seq.to_le_bytes(), (old.len() as u32).to_le_bytes(), crc32(&old).to_le_bytes()].concat();
+                store.flash().ram.write(at, &hdr).unwrap();
+                store.flash().ram.write(at + HEADER as u32, &old).unwrap();
+            }
+            let before = store.flash().ram.0.clone();
+            assert!(!store.comp_log_append(&old));
+            assert!(store.flash().ram.0 == before);
+            let mut store = mount(store.flash);
+            assert!(store.comp_log_latest().as_deref() == Some(old.as_slice()));
+            assert!(!store.comp_log_append(&old));
+            assert!(store.flash().ram.0 == before);
+            assert!(store.comp_log_append(b"smaller snapshot fits without erasing the old header"));
+            let mut store = mount(store.flash);
+            assert_eq!(store.comp_log_latest().as_deref(), Some(&b"smaller snapshot fits without erasing the old header"[..]));
+            assert!(store.comp_log_append(&old));
+            let mut store = mount(store.flash);
+            assert!(store.comp_log_latest().as_deref() == Some(old.as_slice()));
+        }
+    }
+
+    #[test]
+    fn contact_log_large_snapshots_keep_wrapping_without_rescanning() {
+        for (ring, count) in [(false, 216), (true, 350)] {
+            let mount = |flash| {
+                let store = Store::with_regions(flash, (0, COMP_AT), Some((COMP_AT, MIN_COMPANION_SIZE)));
+                if ring { store.with_companion_ring() } else { store }
+            };
+            let mut store = mount(FaultFlash::new(lending_flash()));
+            let mut data = contacts(count);
+            for version in 0..20 {
+                data[32] = version;
+                store.flash().read_bytes = 0;
+                assert!(store.comp_log_append(&data), "version={version}, ring={ring}");
+                if version != 0 {
+                    assert!(store.flash().read_bytes <= HEADER, "a save must not rescan the log or its payload");
+                }
+            }
+            let mut store = mount(store.flash);
+            assert!(store.comp_log_latest().as_deref() == Some(data.as_slice()));
+        }
+    }
+
+    #[test]
+    fn contact_log_failed_commit_is_protected_without_reading_before_retry() {
+        for written in [0, 3, 4] {
+            for read_error in [false, true] {
+                let mut store = fault_t096(FaultFlash::new(RamFlash(vec![0xFF; 0xD5000])));
+                let old = contacts(350);
+                let mut changed = old.clone();
+                changed[32] = b'X';
+                assert!(store.comp_log_append(&old));
+                let at = store.log_head.unwrap().0.next_multiple_of(SECTOR);
+                store.flash().fail = Some(WriteFault::At { offset: at, written });
+                store.flash().fail_read = read_error.then_some(at);
+                assert!(!store.comp_log_append(&changed));
+                assert!(store.flash().fail.is_none());
+                if read_error {
+                    let before = store.flash().ram.0.clone();
+                    for _ in 0..4 {
+                        assert!(!store.comp_log_append(&old));
+                        assert!(store.flash().ram.0 == before, "unresolved commit must not erase either possible copy");
+                    }
+                    store.flash().fail_read = None;
+                }
+                // No comp_log_latest() here: repeated saves must protect the right copy
+                // from their cached state, including Err after all magic bytes were written.
+                for _ in 0..8 {
+                    store.flash().fail = Some(WriteFault::NextBody { written: 64 });
+                    assert!(!store.comp_log_append(&old));
+                    assert!(store.flash().fail.is_none());
+                }
+                let expected = if written == 4 { &changed } else { &old };
+                assert!(store.comp_log_latest().as_deref() == Some(expected.as_slice()));
+                let mut store = fault_t096(store.flash);
+                assert!(store.comp_log_latest().as_deref() == Some(expected.as_slice()));
+                assert!(store.comp_log_append(&changed));
+                let mut store = fault_t096(store.flash);
+                assert!(store.comp_log_latest().as_deref() == Some(changed.as_slice()));
+            }
+        }
+    }
+
+    #[test]
+    fn contact_log_failed_erase_preserves_the_latest_snapshot() {
+        for reopen in [false, true] {
+            let mut store = fault_t096(FaultFlash::new(RamFlash(vec![0xFF; 0xD5000])));
+            let old = contacts(350);
+            let mut changed = old.clone();
+            changed[32] = b'X';
+            assert!(store.comp_log_append(&old));
+            assert!(store.comp_log_append(&changed));
+            store.flash().fail_erase = true;
+            assert!(!store.comp_log_append(&old));
+            assert!(!store.flash().fail_erase);
+            if reopen {
+                store = fault_t096(store.flash);
+            }
+            assert!(store.comp_log_latest().as_deref() == Some(changed.as_slice()));
+            assert!(store.comp_log_append(&old));
+            let mut store = fault_t096(store.flash);
+            assert!(store.comp_log_latest().as_deref() == Some(old.as_slice()));
+        }
+    }
+
+    #[test]
+    fn contact_log_retry_after_header_failure_is_discoverable() {
+        for written in 0..=HEADER - 4 {
+            for at_end in [false, true] {
+                check_contact_log_retry(4, written, false, at_end);
+            }
+        }
+    }
+
+    #[test]
+    fn contact_log_retry_after_torn_header_and_restart_is_discoverable() {
+        for written in 0..=HEADER - 4 {
+            for at_end in [false, true] {
+                check_contact_log_retry(4, written, true, at_end);
+            }
+        }
+    }
+
+    #[test]
+    fn contact_log_retry_after_body_failure_is_discoverable() {
+        for written in [0, 1, 4, 32, 63, 64] {
+            for reopen in [false, true] {
+                for at_end in [false, true] {
+                    check_contact_log_retry(HEADER as u32, written, reopen, at_end);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contact_log_retry_after_commit_failure_is_discoverable() {
+        for written in 0..=4 {
+            for reopen in [false, true] {
+                for at_end in [false, true] {
+                    check_contact_log_retry(0, written, reopen, at_end);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contact_log_recovers_legacy_torn_headers() {
+        for written in 0..=HEADER {
+            let mut store = fault_ring(FaultFlash::new(lending_flash()));
+            assert!(store.comp_log_append(b"old snapshot"));
+            let (at, seq) = store.log_head.unwrap();
+            let failed = [0x33; 64];
+            let hdr = [LOG_MAGIC.to_le_bytes(), seq.to_le_bytes(), (failed.len() as u32).to_le_bytes(), crc32(&failed).to_le_bytes()].concat();
+            // Power fails during the old MAGIC-first header write, potentially inside a word.
+            store.flash().ram.write(at, &hdr[..written]).unwrap();
+            let mut store = fault_ring(store.flash);
+            assert_eq!(store.comp_log_latest().as_deref(), Some(&b"old snapshot"[..]));
+            let retry = [0x55; 96]; // a different length also exercises torn length bits
+            assert!(store.comp_log_append(&retry));
+            let mut store = fault_ring(store.flash);
+            assert_eq!(store.comp_log_latest().as_deref(), Some(&retry[..]), "legacy prefix {written}");
+        }
+    }
+
+    #[test]
+    fn contact_log_keeps_legacy_interrupted_body_skippable() {
+        let mut store = fault_ring(FaultFlash::new(lending_flash()));
+        assert!(store.comp_log_append(b"old snapshot"));
+        let (at, seq) = store.log_head.unwrap();
+        let failed = [0x33; 64];
+        let hdr = [LOG_MAGIC.to_le_bytes(), seq.to_le_bytes(), (failed.len() as u32).to_le_bytes(), crc32(&failed).to_le_bytes()].concat();
+        store.flash().ram.write(at, &hdr).unwrap();
+        store.flash().ram.write(at + HEADER as u32, &failed[..4]).unwrap();
+        let mut store = fault_ring(store.flash);
+        assert_eq!(store.comp_log_latest().as_deref(), Some(&b"old snapshot"[..]));
+        assert_eq!(store.log_head.unwrap(), (at + (HEADER + failed.len()) as u32, seq + 1));
+        assert!(store.comp_log_append(b"retry"));
+        let mut store = fault_ring(store.flash);
+        assert_eq!(store.comp_log_latest().as_deref(), Some(&b"retry"[..]));
+    }
+
+    #[test]
+    fn successful_contact_log_appends_keep_the_compact_layout() {
+        let mut store = fault_ring(FaultFlash::new(lending_flash()));
+        let start = store.log_range().unwrap().0;
+        assert!(store.comp_log_append(b"one"));
+        assert!(store.comp_log_append(b"second"));
+        let used = (HEADER + 3).next_multiple_of(4) + (HEADER + 6).next_multiple_of(4);
+        assert_eq!(store.log_head.unwrap(), (start + used as u32, 3));
+        let mut store = fault_ring(store.flash);
+        assert_eq!(store.comp_log_latest().as_deref(), Some(&b"second"[..]));
+        assert_eq!(store.log_head.unwrap(), (start + used as u32, 3));
+    }
+
     #[test]
     fn a_failed_advert_update_keeps_the_previous_copy() {
         for reopen in [false, true] {
             for stage in 0..3 {
-                let mut store = fault_ring(FaultFlash { ram: lending_flash(), fail: None });
+                let mut store = fault_ring(FaultFlash::new(lending_flash()));
                 let k = key(1);
                 assert!(store.advert_put(&k, b"old advert"));
                 let slot = store.slot_addr(1).unwrap();
@@ -1161,7 +1530,7 @@ mod tests {
 
     #[test]
     fn a_failed_advert_commit_does_not_erase_the_sector_holding_the_previous_copy() {
-        let mut store = fault_ring(FaultFlash { ram: lending_flash(), fail: None });
+        let mut store = fault_ring(FaultFlash::new(lending_flash()));
         let old_slot = SLOTS_PER_SECTOR;
         let old_key = key(old_slot);
         // Fill to the last slot before the sector containing old_key, after wrapping.
@@ -1189,7 +1558,7 @@ mod tests {
 
     #[test]
     fn reopening_uses_the_latest_failed_ring_boundary() {
-        let mut store = fault_ring(FaultFlash { ram: lending_flash(), fail: None });
+        let mut store = fault_ring(FaultFlash::new(lending_flash()));
         let n = store.ring_slots();
         for i in 0..n - 1 {
             assert!(store.advert_put(&key(i), &i.to_le_bytes()));
