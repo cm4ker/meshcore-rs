@@ -98,6 +98,27 @@ fn ina226_reads_the_completed_triggered_sample() {
 }
 
 #[test]
+fn ina226_power_keeps_bit_15_while_current_remains_signed() {
+    for (raw, expected_mw) in [(0x7FFF, 19_999.389), (0x8000, 20_000.0), (39_321, 23_999.635)] {
+        let script = [
+            Write(0x05, 2097),
+            Write(0x00, 0x4523),
+            Read(0x06, Ok(1 << 3)),
+            Read(0x02, Ok(25_600)), // 32 V.
+            Read(0x04, Ok((-30_720i16) as u16)),
+            Read(0x03, Ok(raw)),
+            Write(0x00, 0x4520),
+        ];
+        let mut bus = ScriptBus::new(0x44, &script);
+        let reading = block_on(Ina226.read(&mut bus)).unwrap();
+        assert_eq!(reading.bus_v, 32.0);
+        assert!((reading.current_ma + 750.0).abs() < 0.001);
+        assert!((reading.power_mw - expected_mw).abs() < 0.01, "raw {raw}: {}", reading.power_mw);
+        bus.assert_finished();
+    }
+}
+
+#[test]
 fn ina219_resumes_after_conversion_timeout() {
     let script = [
         Write(0x05, 4096),

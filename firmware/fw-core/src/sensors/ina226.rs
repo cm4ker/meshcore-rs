@@ -93,11 +93,11 @@ impl Ina226 {
             wait_ready(i2c, ADDRESS, REG_MASK_ENABLE, CONVERSION_READY, ready_at).await?;
             let bus = register(i2c, ADDRESS, REG_BUS_VOLTAGE).await?;
             let current = register(i2c, ADDRESS, REG_CURRENT).await? as i16;
-            let power = register(i2c, ADDRESS, REG_POWER).await? as i16;
+            let power = register(i2c, ADDRESS, REG_POWER).await?;
             Some(Reading {
                 bus_v: bus as f32 * 0.00125,
                 current_ma: current as f32 * CURRENT_LSB * 1000.0,
-                power_mw: power.max(0) as f32 * POWER_LSB * 1000.0,
+                power_mw: power as f32 * POWER_LSB * 1000.0,
             })
         }.await;
         write(i2c, ADDRESS, REG_CONFIG, CONFIG_POWER_DOWN).await;
