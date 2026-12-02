@@ -98,6 +98,9 @@ pub(super) struct AutoUpdate {
     file_id: u32,
     /// Open OTA session we can resume if the pull is interrupted mid-patch.
     resume: Option<Resume>,
+    /// Generation of the OTA session this pull opened: kept after `resume` is cleared on Ready so
+    /// a failed commit aborts its own session, and never one another update took over.
+    owned: Option<u32>,
     resume_rounds: u8,
     /// Asked by hand: the neighbour should ask its server again rather than answer from what it knew.
     fresh: bool,
@@ -121,6 +124,7 @@ impl AutoUpdate {
             tries: 0,
             file_id: 0,
             resume: None,
+            owned: None,
             resume_rounds: 0,
             fresh: false,
         }
@@ -256,6 +260,7 @@ impl Repeater {
             a.step = Step::Sleep;
             a.loader = None;
             a.resume = None;
+            a.owned = None;
             a.resume_rounds = 0;
             a.peer = None;
             a.others.clear();
@@ -288,15 +293,17 @@ impl Repeater {
 
     /// Whether the currently open `self.ota` session belongs to this pull.
     fn owns_ota_session(&self) -> bool {
-        self.autoupdate.resume.is_some_and(|r| self.ota.session_id() == Some(r.session))
+        self.autoupdate.owned.is_some_and(|s| self.ota.session_id() == Some(s))
     }
 
     /// Remember the open OTA session and next file offset so an interruption can resume from it.
     fn record_resume(&mut self, offset: u32) {
         if let Some(len) = self.autoupdate.loader.as_ref().filter(|l| l.started()).map(Loader::file_len)
             && let Some(session) = self.ota.session_id()
+            && self.autoupdate.owned.is_none_or(|owned| owned == session)
         {
             let a = &mut self.autoupdate;
+            a.owned = Some(session);
             a.resume = Some(Resume {
                 file_id: a.file_id,
                 len,
@@ -319,6 +326,7 @@ impl Repeater {
             self.ota.handle(&[REQ_TYPE_OTA_ABORT], FIRMWARE_VERSION);
         }
         self.autoupdate.resume = None;
+        self.autoupdate.owned = None;
         self.autoupdate.resume_rounds = 0;
         self.autoupdate.loader = Some(Loader::new(len, self.prefs.fw_channel));
         0
@@ -333,6 +341,7 @@ impl Repeater {
         a.step = Step::Sleep;
         a.loader = None;
         a.resume = None;
+        a.owned = None;
         a.resume_rounds = 0;
         a.by_hand = None;
         a.peer = None;
@@ -424,6 +433,7 @@ impl Repeater {
         if self.ota.busy() && !self.owns_ota_session() {
             self.autoupdate.loader = None;
             self.autoupdate.resume = None;
+            self.autoupdate.owned = None;
             self.autoupdate.at = ctx.now + BUSY_RETRY_MS;
             return;
         }
@@ -493,6 +503,9 @@ impl Repeater {
 
     #[cfg(feature = "net")]
     fn auto_load(&mut self, ctx: &mut MeshCtx, id: u32, mut offset: u32) {
+        if self.ota.session_id() != self.autoupdate.owned {
+            return self.auto_fail_manual(ctx, "another update took over the OTA session".into());
+        }
         let mut buf = [0u8; FW_PIECE];
         for _ in 0..PIECES_PER_PASS {
             let (Some(store), Some(loader)) = (self.fw_store.as_deref_mut(), self.autoupdate.loader.as_mut()) else {
@@ -513,7 +526,11 @@ impl Repeater {
                     offset = next;
                     self.record_resume(offset);
                 }
-                Ok(None) => return self.auto_loaded(ctx),
+                Ok(None) => {
+                    // the session may have opened and completed within this pass
+                    self.record_resume(offset);
+                    return self.auto_loaded(ctx);
+                }
                 Err(why) => {
                     self.record_resume(offset);
                     return self.auto_fail_manual(ctx, why.into());
@@ -529,6 +546,8 @@ impl Repeater {
 
     /// The whole update is in the session and checked: installed now, or when told.
     fn auto_loaded(&mut self, ctx: &mut MeshCtx) {
+        // the session stays open for COMMIT, so its generation is kept here: only `resume` (the
+        // offset to pick up from) is done with
         self.autoupdate.resume = None;
         self.autoupdate.resume_rounds = 0;
         self.autoupdate.tags.clear();
@@ -756,6 +775,7 @@ impl Repeater {
                 if !self.owns_ota_session() {
                     self.autoupdate.loader = None;
                     self.autoupdate.resume = None;
+                    self.autoupdate.owned = None;
                 }
                 self.lora_query(ctx);
             }
@@ -768,6 +788,9 @@ impl Repeater {
     /// A piece of the file at `offset`, fed to the update session; the next one is asked for after
     /// a pause, or the update is in.
     fn lora_piece(&mut self, ctx: &mut MeshCtx, offset: u32, piece: &[u8]) {
+        if self.ota.session_id() != self.autoupdate.owned {
+            return self.auto_fail_manual(ctx, "another update took over the OTA session".into());
+        }
         let Some(loader) = self.autoupdate.loader.as_mut() else {
             return;
         };
@@ -785,7 +808,11 @@ impl Repeater {
                 }
                 self.record_resume(next);
             }
-            Ok(None) => self.auto_loaded(ctx),
+            Ok(None) => {
+                // the session may have opened and completed within this pass
+                self.record_resume(offset);
+                self.auto_loaded(ctx)
+            }
             Err(why) => {
                 self.record_resume(offset);
                 self.auto_fail_manual(ctx, why.into());
@@ -796,6 +823,9 @@ impl Repeater {
     /// Restart into the update, unless a neighbour is loading one from this node (`now`: asked by
     /// hand, it does not wait for that).
     fn auto_install(&mut self, ctx: &mut MeshCtx, now: bool) {
+        if !self.owns_ota_session() {
+            return self.auto_fail_manual(ctx, "another update took over the OTA session".into());
+        }
         let release = self.autoupdate.release.clone();
         // a neighbour loading an update from this node would lose it to the restart
         #[cfg(feature = "net")]
@@ -824,6 +854,7 @@ impl Repeater {
             let a = &mut self.autoupdate;
             a.step = Step::Sleep;
             a.loader = None;
+            a.owned = None;
             a.peer = None;
             a.at = u64::MAX;
             self.console(format!("fw: installing {release} from {source}"));

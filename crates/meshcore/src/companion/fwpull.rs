@@ -79,6 +79,9 @@ pub struct FwPull {
     loader: Option<Loader>,
     /// Open OTA session we can resume if a LoRa pull is interrupted mid-patch.
     resume: Option<Resume>,
+    /// Generation of the OTA session this pull opened: kept after `resume` is cleared on Ready so
+    /// a failed commit aborts its own session, and never one another update took over.
+    owned: Option<u32>,
     resume_rounds: u8,
     by_hand: Option<Hand>,
     /// The next query was asked for by hand: the repeater should not answer from what it knew.
@@ -101,6 +104,7 @@ impl Default for FwPull {
             release: fwstate::Release::default(),
             loader: None,
             resume: None,
+            owned: None,
             resume_rounds: 0,
             by_hand: None,
             fresh: false,
@@ -152,7 +156,11 @@ impl Companion {
     }
 
     pub(super) fn fw_pull_loop(&mut self, ctx: &mut MeshCtx) {
-        if self.fw_blocked().is_some() {
+        if let Some(blocked) = self.fw_blocked() {
+            // A manual check with automatic updates off still leaves its image for `fw install`.
+            if blocked == FwState::Off && self.fwpull.step == Step::Ready {
+                return;
+            }
             if !matches!(self.fwpull.step, Step::Sleep | Step::Ready) || self.fw_owns_ota_session() {
                 self.fw_pull_reset();
             }
@@ -269,11 +277,17 @@ impl Companion {
                 _ => "nothing downloaded: fw check first".into(),
             });
         }
+        if !self.fw_owns_ota_session() {
+            let why = String::from("another update took over the OTA session");
+            self.fw_pull_stop(why.clone());
+            return Err(why);
+        }
         let release = self.fwpull.release.clone();
         let (reply, outcome) = self.ota.handle(&[REQ_TYPE_OTA_COMMIT], FIRMWARE_VERSION);
         let why = match outcome {
             OtaOutcome::Committed => {
                 self.effects.reboot = true;
+                self.fwpull.owned = None;
                 self.fwpull.state = FwState::Installing { release: release.clone() };
                 return Ok(alloc::format!("installing {release}: restarting"));
             }
@@ -305,15 +319,17 @@ impl Companion {
 
     /// Whether the currently open `self.ota` session belongs to this pull.
     fn fw_owns_ota_session(&self) -> bool {
-        self.fwpull.resume.is_some_and(|r| self.ota.session_id() == Some(r.session))
+        self.fwpull.owned.is_some_and(|s| self.ota.session_id() == Some(s))
     }
 
     /// Remember the open OTA session and next file offset so an interruption can resume from it.
     fn fw_record_resume(&mut self, offset: u32) {
         if let Some(len) = self.fwpull.loader.as_ref().filter(|l| l.started()).map(Loader::file_len)
             && let Some(session) = self.ota.session_id()
+            && self.fwpull.owned.is_none_or(|owned| owned == session)
         {
             let p = &mut self.fwpull;
+            p.owned = Some(session);
             p.resume = Some(Resume {
                 file_id: p.file_id,
                 len,
@@ -441,6 +457,7 @@ impl Companion {
             // an update over the app link is under way
             self.fwpull.loader = None;
             self.fwpull.resume = None;
+            self.fwpull.owned = None;
             self.fwpull.at = ctx.now + BUSY_RETRY_MS;
             return;
         }
@@ -468,6 +485,7 @@ impl Companion {
                     let release = fwstate::Release::new(&version, counter);
                     let p = &mut self.fwpull;
                     p.resume = None;
+                    p.owned = None;
                     p.resume_rounds = 0;
                     p.file_id = id;
                     p.step = Step::Load { id, offset: 0 };
@@ -497,6 +515,9 @@ impl Companion {
     /// they come from the server.
     #[cfg(feature = "net")]
     fn fw_load(&mut self, ctx: &mut MeshCtx, id: u32, mut offset: u32) {
+        if self.ota.session_id() != self.fwpull.owned {
+            return self.fw_pull_stop("another update took over the OTA session".into());
+        }
         let mut buf = [0u8; FW_PIECE];
         let mut wait = 0;
         for _ in 0..PIECES_PER_PASS {
@@ -520,7 +541,11 @@ impl Companion {
                     offset = next;
                     self.fw_record_resume(offset);
                 }
-                Ok(None) => return self.fw_loaded(),
+                Ok(None) => {
+                    // the session may have opened and completed within this pass
+                    self.fw_record_resume(offset);
+                    return self.fw_loaded();
+                }
                 Err(why) => {
                     self.fw_record_resume(offset);
                     return self.fw_pull_stop(why.into());
@@ -659,6 +684,7 @@ impl Companion {
                             self.ota.handle(&[REQ_TYPE_OTA_ABORT], FIRMWARE_VERSION);
                         }
                         self.fwpull.resume = None;
+                        self.fwpull.owned = None;
                         self.fwpull.resume_rounds = 0;
                         self.fwpull.loader = Some(Loader::new(len, self.prefs.fw_channel));
                         0
@@ -694,6 +720,7 @@ impl Companion {
                 if !self.fw_owns_ota_session() {
                     self.fwpull.loader = None;
                     self.fwpull.resume = None;
+                    self.fwpull.owned = None;
                 }
                 self.fwpull.step = Step::Query;
                 self.fw_query(ctx);
@@ -707,6 +734,9 @@ impl Companion {
     /// A piece of the file at `offset`, fed to the update session; the next one is asked for after
     /// a pause, or the update is ready.
     fn fw_piece(&mut self, ctx: &mut MeshCtx, offset: u32, piece: &[u8]) -> Result<(), &'static str> {
+        if self.ota.session_id() != self.fwpull.owned {
+            return Err("another update took over the OTA session");
+        }
         let Some(loader) = self.fwpull.loader.as_mut() else {
             return Err("no update file");
         };
@@ -725,7 +755,11 @@ impl Companion {
                 self.fwpull.at = ctx.now + PIECE_GAP_MS;
                 self.fw_record_resume(next);
             }
-            None => self.fw_loaded(),
+            None => {
+                // the session may have opened and completed within this pass
+                self.fw_record_resume(offset);
+                self.fw_loaded()
+            }
         }
         Ok(())
     }
@@ -735,6 +769,8 @@ impl Companion {
         let len = self.fwpull.loader.as_ref().map_or(0, |l| l.file_len());
         let install = self.prefs.fw_mode == mode::INSTALL || self.fwpull.by_hand == Some(Hand::Update);
         self.fwpull.step = Step::Ready;
+        // the session stays open for COMMIT, so its generation is kept here: only `resume` (the
+        // offset to pick up from) is done with
         self.fwpull.resume = None;
         self.fwpull.resume_rounds = 0;
         self.fwpull.tags.clear();

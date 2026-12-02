@@ -2616,6 +2616,232 @@ fn a_companion_resumes_unless_storage_is_borrowed() {
     assert!(!c.app.ota.busy(), "OTA session released");
 }
 
+/// A target whose activation always fails: a transient commit error, with the session left staged.
+struct FailActivation(RamSlots);
+
+impl meshcore::ota::FirmwareTarget for FailActivation {
+    fn capacity(&self) -> u32 { self.0.capacity() }
+    fn erase(&mut self, o: u32, l: u32) -> bool { self.0.erase(o, l) }
+    fn write(&mut self, o: u32, d: &[u8]) -> bool { self.0.write(o, d) }
+    fn read(&mut self, o: u32, b: &mut [u8]) -> bool { self.0.read(o, b) }
+    fn activate(&mut self, _s: u32) -> bool { false }
+    fn running_capacity(&self) -> u32 { self.0.running_capacity() }
+    fn read_running(&mut self, o: u32, b: &mut [u8]) -> bool { self.0.read_running(o, b) }
+}
+
+#[test]
+fn audit_companion_commit_failure_releases_own_session() {
+    let root = LocalIdentity::from_seed(&[42; 32]);
+    let base = esp_image(&[1u8; 3_000]);
+    let image = esp_image(&[2u8; 3_100]);
+    let mut serving = serving_repeater(delta_release(&root, 5, &base, &image));
+    let (mut c, slot) = pulling_companion(&root, &base);
+    c.app.ota.target = Some(Box::new(FailActivation(RamSlots { running: base.clone(), slot: slot.clone() })));
+    let mut air = Air::new();
+    air.link(0, 1);
+    air.run(&mut [&mut serving, &mut c], 20_000);
+    c.app.fw_check_now(&c.ctx, false).unwrap();
+    air.run(&mut [&mut serving, &mut c], 120_000);
+    assert!(matches!(c.app.fw_state(), FwState::Ready { .. }));
+    assert!(c.app.fw_install().is_err());
+    assert!(matches!(c.app.fw_state(), FwState::Failed { .. }));
+    assert!(!c.app.ota.busy(), "commit failure releases the pull's own session");
+    c.app.ota.target = Some(Box::new(RamSlots { running: base, slot }));
+    c.app.fw_check_now(&c.ctx, false).unwrap();
+    air.run(&mut [&mut serving, &mut c], 21 * 60_000);
+    assert!(
+        matches!(c.app.fw_state(), FwState::Ready { .. }),
+        "retry cannot restart after transient activation error: {:?}",
+        c.app.fw_state()
+    );
+}
+
+#[test]
+fn audit_repeater_commit_failure_releases_own_session() {
+    use meshcore::release::{board, role};
+    let root = LocalIdentity::from_seed(&[42; 32]);
+    let base = esp_image(&[1u8; 3_000]);
+    let image = esp_image(&[2u8; 3_100]);
+    let file = delta_release_for(&root, board::HELTEC_V4, role::REPEATER, 0, 5, &base, &image);
+    let mut serving = serving_repeater(file);
+    let (mut r, slot) = self_updating_repeater(3, &root, &base);
+    r.app.fw_store = Some(Box::new(Offline));
+    r.app.prefs.fw_mode = meshcore::fwstate::mode::DOWNLOAD;
+    r.app.ota.target = Some(Box::new(FailActivation(RamSlots { running: base.clone(), slot: slot.clone() })));
+    let mut air = Air::new();
+    air.link(0, 1);
+    air.run(&mut [&mut serving, &mut r], 20_000);
+    assert!(r.app.handle_command(&mut r.ctx, 0, "fw check").starts_with("OK"));
+    air.run(&mut [&mut serving, &mut r], 120_000);
+    assert!(matches!(r.app.fw_state(), FwState::Ready { .. }));
+    assert!(r.app.handle_command(&mut r.ctx, 0, "fw install").starts_with("Error"));
+    assert!(matches!(r.app.fw_state(), FwState::Failed { .. }));
+    assert!(!r.app.ota.busy(), "commit failure releases the pull's own session");
+    r.app.ota.target = Some(Box::new(RamSlots { running: base, slot }));
+    assert!(r.app.handle_command(&mut r.ctx, 0, "fw check").starts_with("OK"));
+    air.run(&mut [&mut serving, &mut r], 21 * 60_000);
+    assert!(
+        matches!(r.app.fw_state(), FwState::Ready { .. }),
+        "retry cannot restart after transient activation error: {:?}",
+        r.app.fw_state()
+    );
+}
+
+/// The pull keeps its session generation across Ready; cleanup must match it, not just any session.
+#[test]
+fn audit_pull_cleanup_never_aborts_a_foreign_session() {
+    use meshcore::ota::REQ_TYPE_OTA_BEGIN;
+    use sha2::{Digest, Sha256};
+    let root = LocalIdentity::from_seed(&[42; 32]);
+    let base = esp_image(&[1u8; 3_000]);
+    let image = esp_image(&noise(8_000));
+    let mut serving = serving_repeater(delta_release(&root, 5, &base, &image));
+    let (mut c, _slot) = pulling_companion(&root, &base);
+    let mut air = Air::new();
+    air.link(0, 1);
+    air.run(&mut [&mut serving, &mut c], 20_000);
+    let _ = c.app.fw_check_now(&c.ctx, true);
+    air.run(&mut [&mut serving, &mut c], 20_000);
+    let own = c.app.ota.session_id().expect("the pull opened a session");
+    assert!(matches!(c.app.fw_state(), FwState::Downloading { .. }), "{:?}", c.app.fw_state());
+
+    // another update takes the OTA session over, as an app-link upload would
+    c.app.ota.roots.clear();
+    let foreign_image = esp_image(&[9u8; 300]);
+    let sha: [u8; 32] = Sha256::digest(&foreign_image).into();
+    let mut begin = vec![REQ_TYPE_OTA_BEGIN];
+    begin.extend_from_slice(&(foreign_image.len() as u32).to_le_bytes());
+    begin.extend_from_slice(&sha);
+    begin.extend_from_slice(&(meshcore::fwshare::FW_PIECE as u16).to_le_bytes());
+    begin.push(0); // uncompressed
+    let (reply, _) = c.app.ota.handle(&begin, meshcore::FIRMWARE_VERSION);
+    assert_eq!(reply.unwrap()[0], 0, "the foreign session began");
+    let foreign = c.app.ota.session_id().expect("the foreign session is open");
+    assert_ne!(foreign, own);
+
+    // the pull's own cleanup runs (no pinned root now): it must leave the foreign session alone
+    let now = c.ctx.now;
+    c.poll(now);
+    assert_eq!(c.app.ota.session_id(), Some(foreign), "the pull aborted a foreign session");
+    assert!(c.app.ota.busy());
+}
+
+#[test]
+fn audit_companion_manual_download_stays_installable_with_auto_off() {
+    let root = LocalIdentity::from_seed(&[42; 32]);
+    let base = esp_image(&[1u8; 3_000]);
+    let image = esp_image(&[2u8; 3_100]);
+    let mut serving = serving_repeater(delta_release(&root, 5, &base, &image));
+    let (mut c, slot) = pulling_companion(&root, &base);
+    c.app.prefs.fw_mode = meshcore::fwstate::mode::OFF;
+    let mut air = Air::new();
+    air.link(0, 1);
+    air.run(&mut [&mut serving, &mut c], 20_000);
+    c.app.fw_check_now(&c.ctx, false).unwrap();
+    air.run(&mut [&mut serving, &mut c], 120_000);
+    assert!(matches!(c.app.fw_state(), FwState::Ready { .. }));
+    c.poll(c.ctx.now + 1_000);
+    assert!(c.app.ota.busy(), "a manual download stays staged with auto off");
+    assert!(c.app.fw_install().is_ok());
+    assert!(slot.borrow().1);
+}
+
+/// A local app-link BEGIN replaces the pull's session, without changing its update policy.
+fn begin_foreign_update(ota: &mut meshcore::ota::OtaEndpoint, complete: bool) -> u32 {
+    use meshcore::ota::REQ_TYPE_OTA_BEGIN;
+    use sha2::{Digest, Sha256};
+    let image = esp_image(&[9u8; 300]);
+    let sha: [u8; 32] = Sha256::digest(&image).into();
+    let mut begin = vec![REQ_TYPE_OTA_BEGIN];
+    begin.extend_from_slice(&(image.len() as u32).to_le_bytes());
+    begin.extend_from_slice(&sha);
+    begin.extend_from_slice(&(meshcore::fwshare::FW_PIECE as u16).to_le_bytes());
+    begin.push(0);
+    // Local uploads may be unsigned. Restore the root immediately so the old pull keeps running.
+    let roots = core::mem::take(&mut ota.roots);
+    let (reply, _) = ota.handle(&begin, meshcore::FIRMWARE_VERSION);
+    ota.roots = roots;
+    assert_eq!(reply.unwrap()[0], 0);
+    if complete {
+        for (index, piece) in image.chunks(meshcore::fwshare::FW_PIECE).enumerate() {
+            ota.feed_chunk(index as u16, piece).unwrap();
+        }
+    }
+    ota.session_id().unwrap()
+}
+
+#[test]
+fn audit_companion_never_feeds_or_commits_a_replacement_session() {
+    for ready in [false, true] {
+        let root = LocalIdentity::from_seed(&[42; 32]);
+        let base = esp_image(&[1u8; 3_000]);
+        let image = if ready { esp_image(&[2u8; 3_100]) } else { esp_image(&noise(8_000)) };
+        let mut serving = serving_repeater(delta_release(&root, 5, &base, &image));
+        let (mut c, slot) = pulling_companion(&root, &base);
+        let mut air = Air::new();
+        air.link(0, 1);
+        air.run(&mut [&mut serving, &mut c], 20_000);
+        c.app.fw_check_now(&c.ctx, false).unwrap();
+        air.run(&mut [&mut serving, &mut c], if ready { 120_000 } else { 20_000 });
+        if ready {
+            assert!(matches!(c.app.fw_state(), FwState::Ready { .. }));
+        } else {
+            assert!(matches!(c.app.fw_state(), FwState::Downloading { .. }));
+        }
+        let own = c.app.ota.session_id().unwrap();
+        let foreign = begin_foreign_update(&mut c.app.ota, ready);
+        assert_ne!(own, foreign);
+        let before = slot.borrow().0.clone();
+        if ready {
+            assert!(c.app.fw_install().is_err(), "must not commit the replacement update");
+        } else {
+            air.run(&mut [&mut serving, &mut c], 20_000);
+        }
+        assert_eq!(c.app.ota.session_id(), Some(foreign), "must not abort the replacement update");
+        assert_eq!(slot.borrow().0, before, "must not feed pieces to the replacement update");
+        assert!(!slot.borrow().1, "must not activate the replacement update");
+        assert!(matches!(c.app.fw_state(), FwState::Failed { .. }));
+    }
+}
+
+#[test]
+fn audit_repeater_never_feeds_or_commits_a_replacement_session() {
+    use meshcore::release::{board, role};
+    for ready in [false, true] {
+        let root = LocalIdentity::from_seed(&[42; 32]);
+        let base = esp_image(&[1u8; 3_000]);
+        let image = if ready { esp_image(&[2u8; 3_100]) } else { esp_image(&noise(8_000)) };
+        let file = delta_release_for(&root, board::HELTEC_V4, role::REPEATER, 0, 5, &base, &image);
+        let mut serving = serving_repeater(file);
+        let (mut r, slot) = self_updating_repeater(3, &root, &base);
+        r.app.fw_store = Some(Box::new(Offline));
+        r.app.prefs.fw_mode = meshcore::fwstate::mode::DOWNLOAD;
+        let mut air = Air::new();
+        air.link(0, 1);
+        air.run(&mut [&mut serving, &mut r], 20_000);
+        assert!(r.app.handle_command(&mut r.ctx, 0, "fw check").starts_with("OK"));
+        air.run(&mut [&mut serving, &mut r], if ready { 120_000 } else { 20_000 });
+        if ready {
+            assert!(matches!(r.app.fw_state(), FwState::Ready { .. }));
+        } else {
+            assert!(matches!(r.app.fw_state(), FwState::Downloading { .. }));
+        }
+        let own = r.app.ota.session_id().unwrap();
+        let foreign = begin_foreign_update(&mut r.app.ota, ready);
+        assert_ne!(own, foreign);
+        let before = slot.borrow().0.clone();
+        if ready {
+            assert!(r.app.handle_command(&mut r.ctx, 0, "fw install").starts_with("Error"));
+        } else {
+            air.run(&mut [&mut serving, &mut r], 20_000);
+        }
+        assert_eq!(r.app.ota.session_id(), Some(foreign), "must not abort the replacement update");
+        assert_eq!(slot.borrow().0, before, "must not feed pieces to the replacement update");
+        assert!(!slot.borrow().1, "must not activate the replacement update");
+        assert!(matches!(r.app.fw_state(), FwState::Failed { .. }));
+    }
+}
+
 #[test]
 fn companion_takes_the_time_from_a_beacon_and_the_app_does_not_see_it() {
     use meshcore::timesync::{self, Clock, Token};
