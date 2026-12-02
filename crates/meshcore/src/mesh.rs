@@ -911,7 +911,7 @@ impl<A: MeshApp> Mesh<A> {
             }
             PAYLOAD_TYPE_ADVERT => {
                 let i = PUB_KEY_SIZE + 4 + SIGNATURE_SIZE;
-                if pkt.payload_len >= i {
+                if (i..=i + MAX_ADVERT_DATA_SIZE).contains(&pkt.payload_len) {
                     let id = Identity::from_slice(&pkt.payload[..PUB_KEY_SIZE]).unwrap();
                     if id.pub_key == *ctx.self_id.pub_key() {
                         // our own advert echoed back
@@ -919,7 +919,7 @@ impl<A: MeshApp> Mesh<A> {
                         Self::mark_seen(ctx, app, pkt);
                         let ts = read_u32(&pkt.payload, PUB_KEY_SIZE);
                         let sig: [u8; SIGNATURE_SIZE] = pkt.payload[PUB_KEY_SIZE + 4..i].try_into().unwrap();
-                        let app_len = (pkt.payload_len - i).min(MAX_ADVERT_DATA_SIZE);
+                        let app_len = pkt.payload_len - i;
                         let app_data: Vec<u8> = pkt.payload[i..i + app_len].to_vec();
 
                         let mut msg = [0u8; PUB_KEY_SIZE + 4 + MAX_ADVERT_DATA_SIZE];
