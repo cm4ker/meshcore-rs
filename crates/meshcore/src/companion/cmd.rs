@@ -810,6 +810,9 @@ impl Companion {
                 self.write_ok();
             }
             CMD_SET_DEFAULT_FLOOD_SCOPE => {
+                if len != 1 && len < 1 + 31 + 16 {
+                    return self.write_err(ERR_CODE_ILLEGAL_ARG);
+                }
                 if len >= 1 + 31 + 16 {
                     let name = c_str(&frame[1..32]);
                     if name.is_empty() || name.len() >= 31 {

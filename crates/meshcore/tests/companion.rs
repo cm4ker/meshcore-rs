@@ -153,6 +153,38 @@ fn exchange_adverts(air: &mut Air, a: &mut Mesh<Companion>, b: &mut Mesh<Compani
 }
 
 #[test]
+fn truncated_default_flood_scope_preserves_the_saved_scope() {
+    let mut node = companion(1, "Alice");
+    let scope = |name: &[u8], key: u8| {
+        let mut frame = vec![CMD_SET_DEFAULT_FLOOD_SCOPE];
+        frame.extend_from_slice(name);
+        frame.resize(32, 0);
+        frame.extend_from_slice(&[key; 16]);
+        frame
+    };
+    let old = scope(b"old", 0x11);
+    assert_eq!(cmd(&mut node, &old), vec![vec![RESP_CODE_OK]]);
+    assert!(node.app.take_effects().save_prefs);
+    let saved = cmd(&mut node, &[CMD_GET_DEFAULT_FLOOD_SCOPE]);
+    let new = scope(b"new", 0x22);
+    for len in 2..new.len() {
+        assert_eq!(cmd(&mut node, &new[..len]), vec![vec![RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]], "length {len}");
+        assert!(!node.app.take_effects().save_prefs, "length {len} must not save preferences");
+        assert_eq!(cmd(&mut node, &[CMD_GET_DEFAULT_FLOOD_SCOPE]), saved, "length {len}");
+    }
+
+    assert_eq!(cmd(&mut node, &new), vec![vec![RESP_CODE_OK]]);
+    assert!(node.app.take_effects().save_prefs);
+    let mut expected = new;
+    expected[0] = RESP_CODE_DEFAULT_FLOOD_SCOPE;
+    assert_eq!(cmd(&mut node, &[CMD_GET_DEFAULT_FLOOD_SCOPE]), vec![expected]);
+    assert_eq!(cmd(&mut node, &[CMD_SET_DEFAULT_FLOOD_SCOPE]), vec![vec![RESP_CODE_OK]]);
+    assert!(node.app.take_effects().save_prefs);
+    assert_eq!(cmd(&mut node, &[CMD_GET_DEFAULT_FLOOD_SCOPE]), vec![vec![RESP_CODE_DEFAULT_FLOOD_SCOPE]]);
+    assert_eq!(node.app.prefs.default_scope_key, [0; 16]);
+}
+
+#[test]
 fn device_query_and_app_start() {
     let mut a = companion(1, "Alice");
     let f = cmd(&mut a, &[CMD_DEVICE_QUERY, 3]);
