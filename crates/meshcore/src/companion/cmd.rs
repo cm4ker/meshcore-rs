@@ -652,11 +652,11 @@ impl Companion {
                 }
                 None => self.write_err(ERR_CODE_BAD_STATE),
             },
-            CMD_SEND_TRACE_PATH if len > 10 && len - 10 < MAX_PACKET_PAYLOAD - 5 => {
+            CMD_SEND_TRACE_PATH if len > 10 => {
                 let path_len = len - 10;
                 let flags = frame[9];
                 let path_sz = flags & 0x03;
-                if (path_len >> path_sz) > MAX_PATH_SIZE || !path_len.is_multiple_of(1 << path_sz) {
+                if !MeshCtx::valid_trace_path(path_len, flags) {
                     return self.write_err(ERR_CODE_ILLEGAL_ARG);
                 }
                 let tag = u32_at(1);
