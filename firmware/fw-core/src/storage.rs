@@ -18,6 +18,8 @@
 
 mod clock;
 mod lend;
+#[cfg(test)]
+mod rescue_handover_tests;
 
 pub use lend::{Before, Mount};
 
