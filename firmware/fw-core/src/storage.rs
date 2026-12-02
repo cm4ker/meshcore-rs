@@ -20,6 +20,8 @@ mod clock;
 mod lend;
 #[cfg(test)]
 mod blob_read_tests;
+#[cfg(test)]
+mod rescue_write_tests;
 
 pub use lend::{Before, Mount};
 

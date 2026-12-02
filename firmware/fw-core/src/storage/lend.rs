@@ -420,7 +420,14 @@ impl<F: NorFlash> Store<F> {
         }
         // the next record goes after this one even if its write is cut short: its length skips it
         self.lending.as_mut().unwrap().head = Some(at + size);
-        self.rescue_record(at, tag, key, &parts.concat())
+        let saved = self.rescue_record(at, tag, key, &parts.concat());
+        if !saved {
+            // Only a readable length lets the scanner reach a later record. Use the same
+            // next position as a cold mount; a torn header must not hide an accepted save.
+            let next = self.rescue_records().map_or(cap, |(_, next)| next);
+            self.lending.as_mut().unwrap().head = Some(next);
+        }
+        saved
     }
 
     /// The area's data anew: `recs` behind a fresh header, the partition lent from then on.
