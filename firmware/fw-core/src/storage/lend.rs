@@ -625,14 +625,14 @@ impl<F: NorFlash> Store<F> {
     /// than all.
     pub(super) fn lend_from(&mut self, region: (u32, u32), ring: bool) -> bool {
         let (comp, ring_now) = (self.comp, self.ring);
-        (self.comp, self.ring, self.log_head, self.ring_head) = (Some(region), ring, None, None);
+        (self.comp, self.ring, self.log_head, self.log_latest, self.log_commit, self.ring_head) = (Some(region), ring, None, None, None, None);
         let blobs = self.blob_records();
         let mut contacts = self.comp_log_latest();
         let mut adverts = match ring {
             true => self.ring_newest(ADVERTS_MOVED).into_iter().rev().collect(),
             false => self.table_newest(ADVERTS_MOVED),
         };
-        (self.comp, self.ring, self.log_head, self.ring_head) = (comp, ring_now, None, None);
+        (self.comp, self.ring, self.log_head, self.log_latest, self.log_commit, self.ring_head) = (comp, ring_now, None, None, None, None);
         let Some(cap) = self.lending.as_ref().map(|l| l.capacity()) else {
             return false;
         };
