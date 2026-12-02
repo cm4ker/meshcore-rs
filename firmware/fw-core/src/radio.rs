@@ -83,6 +83,8 @@ pub enum Error {
     TxTimeout,
     /// The chip rejected a command or failed to calibrate.
     Command,
+    /// An SPI transfer (or the NSS line) failed.
+    Spi,
 }
 
 pub struct RxFrame {

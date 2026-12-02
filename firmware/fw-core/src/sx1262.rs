@@ -262,39 +262,54 @@ impl<SPI: SpiBus, OUT: OutputPin, IN: InputPin, IRQ: IrqPin> Sx1262<SPI, OUT, IN
         Ok(())
     }
 
+    /// Run one NSS-framed SPI transaction. Flush before releasing NSS even after a transfer
+    /// fails: `SpiBus` operations may return while the bus is still active.
+    fn spi_transaction<T>(
+        &mut self,
+        op: impl FnOnce(&mut SPI) -> Result<T, SPI::Error>,
+    ) -> Result<T, Error> {
+        let selected = self.nss.set_low().map_err(|_| Error::Spi);
+        let result = match selected {
+            Ok(()) => {
+                let result = op(&mut self.spi).map_err(|_| Error::Spi);
+                let flushed = self.spi.flush().map_err(|_| Error::Spi);
+                result.and_then(|value| flushed.map(|()| value))
+            }
+            Err(e) => Err(e),
+        };
+        let released = self.nss.set_high().map_err(|_| Error::Spi);
+        let value = result?;
+        released?;
+        Ok(value)
+    }
+
     fn command(&mut self, op: u8, args: &[u8]) -> Result<(), Error> {
         self.wait_busy(20)?;
-        let _ = self.nss.set_low();
-        let _ = self.spi.write(&[op]);
-        let _ = self.spi.write(args);
-        let _ = self.spi.flush();
-        let _ = self.nss.set_high();
-        Ok(())
+        self.spi_transaction(|spi| {
+            spi.write(&[op])?;
+            spi.write(args)
+        })
     }
 
     /// Command with response: `op, args..., NOP(status), data...`.
     fn command_read(&mut self, op: u8, args: &[u8], out: &mut [u8]) -> Result<(), Error> {
         self.wait_busy(20)?;
-        let _ = self.nss.set_low();
-        let _ = self.spi.write(&[op]);
-        let _ = self.spi.write(args);
-        let mut status = [0u8];
-        let _ = self.spi.transfer_in_place(&mut status);
-        out.fill(0);
-        let _ = self.spi.transfer_in_place(out);
-        let _ = self.spi.flush();
-        let _ = self.nss.set_high();
-        Ok(())
+        self.spi_transaction(|spi| {
+            spi.write(&[op])?;
+            spi.write(args)?;
+            let mut status = [0u8];
+            spi.transfer_in_place(&mut status)?;
+            out.fill(0);
+            spi.transfer_in_place(out)
+        })
     }
 
     fn write_register(&mut self, addr: u16, data: &[u8]) -> Result<(), Error> {
         self.wait_busy(20)?;
-        let _ = self.nss.set_low();
-        let _ = self.spi.write(&[CMD_WRITE_REGISTER, (addr >> 8) as u8, addr as u8]);
-        let _ = self.spi.write(data);
-        let _ = self.spi.flush();
-        let _ = self.nss.set_high();
-        Ok(())
+        self.spi_transaction(|spi| {
+            spi.write(&[CMD_WRITE_REGISTER, (addr >> 8) as u8, addr as u8])?;
+            spi.write(data)
+        })
     }
 
     fn read_register(&mut self, addr: u16, out: &mut [u8]) -> Result<(), Error> {
@@ -561,11 +576,10 @@ impl<SPI: SpiBus, OUT: OutputPin, IN: InputPin, IRQ: IrqPin> LoraRadio for Sx126
         self.command(CMD_SET_STANDBY, &[STDBY_RC])?;
         self.set_packet_params(frame.len() as u8)?;
         self.wait_busy(20)?;
-        let _ = self.nss.set_low();
-        let _ = self.spi.write(&[CMD_WRITE_BUFFER, 0x00]);
-        let _ = self.spi.write(frame);
-        let _ = self.spi.flush();
-        let _ = self.nss.set_high();
+        self.spi_transaction(|spi| {
+            spi.write(&[CMD_WRITE_BUFFER, 0x00])?;
+            spi.write(frame)
+        })?;
         self.set_irq(IRQ_TX_DONE | IRQ_TIMEOUT, IRQ_TX_DONE | IRQ_TIMEOUT)?;
         self.clear_irq(IRQ_ALL)?;
         let timeout = tx_timeout_ticks(timeout_ms).to_be_bytes();
@@ -603,10 +617,15 @@ impl<SPI: SpiBus, OUT: OutputPin, IN: InputPin, IRQ: IrqPin> LoraRadio for Sx126
         self.command(CMD_SET_STANDBY, &[STDBY_RC])?;
         self.command(CMD_SET_SLEEP, &[0x04])?; // warm start: configuration retained
         Timer::after_millis(2).await;
-        let _ = self.nss.set_low(); // wake up
+        if self.nss.set_low().is_err() {
+            let _ = self.nss.set_high();
+            return Err(Error::Spi);
+        }
         Timer::after_micros(200).await;
-        let _ = self.spi.flush();
-        let _ = self.nss.set_high();
+        let flushed = self.spi.flush().map_err(|_| Error::Spi);
+        let released = self.nss.set_high().map_err(|_| Error::Spi);
+        flushed?;
+        released?;
         self.wait_busy(10)?;
         self.command(CMD_SET_STANDBY, &[STDBY_RC])?;
         self.command(CMD_CALIBRATE, &[0x7F])?;
