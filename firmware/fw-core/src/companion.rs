@@ -306,6 +306,20 @@ async fn battery_mv<B: Board>(board: &mut B, set: f32) -> u16 {
     }
 }
 
+/// Sound the speaker once when the message count changed, with or without a screen. A muted node
+/// and a board without a buzzer stay silent, but the counter still advances, so unmuting later
+/// does not replay messages that arrived while muted. Returns whether there are new messages.
+fn notify_new_messages<B: Board>(board: &mut B, received: u32, lit: &mut u32, quiet: bool) -> bool {
+    if received == *lit {
+        return false;
+    }
+    *lit = received;
+    if board.has_buzzer() && !quiet {
+        board.notify(Notify::Message);
+    }
+    true
+}
+
 /// The update page: where pulling an update from the release server or a neighbouring repeater
 /// stands, in the same words as `fw` (in Russian).
 fn pull_info(app: &Companion, now: u64) -> PullInfo {
@@ -731,6 +745,13 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
             (true, false) => BleState::Waiting,
             (true, true) => BleState::Connected,
         };
+        // the speaker sounds with or without a screen; the interface below only lights it
+        let new_message = notify_new_messages(
+            &mut board,
+            mesh.app.messages_received,
+            &mut messages_lit,
+            mesh.app.prefs.buzzer_quiet,
+        );
         if ui.enabled() {
             let new_mode = ScreenMode::from_code(mesh.app.prefs.screen_mode);
             if new_mode != screen_mode {
@@ -796,11 +817,7 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
                 messages_seen = mesh.app.messages_received;
             }
             // a new message lights a dark screen only in Auto mode
-            if mesh.app.messages_received != messages_lit {
-                messages_lit = mesh.app.messages_received;
-                if !mesh.app.prefs.buzzer_quiet {
-                    board.notify(Notify::Message);
-                }
+            if new_message {
                 match screen_mode {
                     ScreenMode::Auto => {
                         ui.wake(now);
@@ -1004,5 +1021,92 @@ pub async fn run<P: Platform, R: LoraRadio, B: Board>(
             comp_save(&store, CompBlob::Clock, &mesh.ctx.current_time().to_le_bytes());
             platform.reboot();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A headless board: no interface (`ui_pages` is empty), buzzer optional.
+    struct FakeBoard {
+        buzzer: bool,
+        beeps: u32,
+    }
+
+    impl FakeBoard {
+        fn new(buzzer: bool) -> Self {
+            Self { buzzer, beeps: 0 }
+        }
+    }
+
+    impl Board for FakeBoard {
+        fn manufacturer(&self) -> &str {
+            "test"
+        }
+
+        fn release_board(&self) -> u8 {
+            0
+        }
+
+        fn max_tx_power_dbm(&self) -> i8 {
+            0
+        }
+
+        fn has_buzzer(&self) -> bool {
+            self.buzzer
+        }
+
+        fn notify(&mut self, kind: Notify) {
+            if kind == Notify::Message {
+                self.beeps += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn headless_board_sounds_once_per_message_count_change() {
+        let mut board = FakeBoard::new(true);
+        let mut lit = 0;
+        assert!(board.ui_pages().is_empty());
+
+        assert!(!notify_new_messages(&mut board, 0, &mut lit, false));
+        assert_eq!(board.beeps, 0);
+
+        assert!(notify_new_messages(&mut board, 1, &mut lit, false));
+        assert_eq!((board.beeps, lit), (1, 1));
+
+        // polling again without a new message must not sound it twice
+        assert!(!notify_new_messages(&mut board, 1, &mut lit, false));
+        assert_eq!((board.beeps, lit), (1, 1));
+
+        // several messages between polls: one alert, and the counter catches up
+        assert!(notify_new_messages(&mut board, 3, &mut lit, false));
+        assert_eq!((board.beeps, lit), (2, 3));
+    }
+
+    #[test]
+    fn muted_messages_advance_without_sound_and_do_not_replay() {
+        let mut board = FakeBoard::new(true);
+        let mut lit = 0;
+
+        assert!(notify_new_messages(&mut board, 2, &mut lit, true));
+        assert_eq!((board.beeps, lit), (0, 2));
+
+        // unmuting with no new message leaves the old ones silent
+        assert!(!notify_new_messages(&mut board, 2, &mut lit, false));
+        assert_eq!((board.beeps, lit), (0, 2));
+
+        assert!(notify_new_messages(&mut board, 3, &mut lit, false));
+        assert_eq!((board.beeps, lit), (1, 3));
+    }
+
+    #[test]
+    fn board_without_buzzer_stays_quiet_but_counts() {
+        let mut board = FakeBoard::new(false);
+        let mut lit = 0;
+
+        assert!(notify_new_messages(&mut board, 4, &mut lit, false));
+        assert_eq!((board.beeps, lit), (0, 4));
     }
 }
