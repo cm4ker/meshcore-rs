@@ -13,6 +13,9 @@ use meshcore::radio::RadioParams;
 
 use crate::radio::{Error, IrqPin, LoraRadio, RxEvent, RxFrame};
 
+#[cfg(test)]
+mod tests;
+
 const CMD_NOP: u16 = 0x0000;
 const CMD_READ_RX_FIFO: u16 = 0x0001;
 const CMD_WRITE_TX_FIFO: u16 = 0x0002;
@@ -170,27 +173,46 @@ impl<SPI: SpiBus, OUT: OutputPin, IN: InputPin, IRQ: IrqPin> Lr2021<SPI, OUT, IN
         Ok(())
     }
 
+    /// Run one NSS-framed SPI transaction. Flush before releasing NSS even after a transfer
+    /// fails: `SpiBus` operations may return while the bus is still active.
+    fn spi_transaction<T>(
+        &mut self,
+        op: impl FnOnce(&mut SPI) -> Result<T, SPI::Error>,
+    ) -> Result<T, Error> {
+        let selected = self.nss.set_low().map_err(|_| Error::Spi);
+        let result = match selected {
+            Ok(()) => {
+                let result = op(&mut self.spi).map_err(|_| Error::Spi);
+                let flushed = self.spi.flush().map_err(|_| Error::Spi);
+                result.and_then(|value| flushed.map(|()| value))
+            }
+            Err(e) => Err(e),
+        };
+        let released = self.nss.set_high().map_err(|_| Error::Spi);
+        let value = result?;
+        released?;
+        Ok(value)
+    }
+
     fn write(&mut self, cmd: u16, args: &[u8]) -> Result<(), Error> {
         self.wait_busy(50)?;
-        let _ = self.nss.set_low();
-        let _ = self.spi.write(&cmd.to_be_bytes());
-        let _ = self.spi.write(args);
-        let _ = self.spi.flush();
-        let _ = self.nss.set_high();
-        Ok(())
+        self.spi_transaction(|spi| {
+            spi.write(&cmd.to_be_bytes())?;
+            spi.write(args)
+        })
     }
 
     /// The command, then a NOP transaction answering `stat1, stat2, out...`.
     fn read(&mut self, cmd: u16, args: &[u8], out: &mut [u8]) -> Result<(), Error> {
         self.write(cmd, args)?;
         self.wait_busy(50)?;
-        let mut status = [0u8; 2];
-        let _ = self.nss.set_low();
-        let _ = self.spi.transfer_in_place(&mut status);
-        out.fill(0);
-        let _ = self.spi.transfer_in_place(out);
-        let _ = self.spi.flush();
-        let _ = self.nss.set_high();
+        let status = self.spi_transaction(|spi| {
+            let mut status = [0u8; 2];
+            spi.transfer_in_place(&mut status)?;
+            out.fill(0);
+            spi.transfer_in_place(out)?;
+            Ok(status)
+        })?;
         if status[0] == 0x00 || status[0] == 0xFF {
             return Err(Error::NotFound);
         }
@@ -199,11 +221,11 @@ impl<SPI: SpiBus, OUT: OutputPin, IN: InputPin, IRQ: IrqPin> Lr2021<SPI, OUT, IN
 
     fn irq_status(&mut self) -> Result<u32, Error> {
         self.wait_busy(50)?;
-        let mut buf = [0u8; 6];
-        let _ = self.nss.set_low();
-        let _ = self.spi.transfer_in_place(&mut buf);
-        let _ = self.spi.flush();
-        let _ = self.nss.set_high();
+        let buf = self.spi_transaction(|spi| {
+            let mut buf = [0u8; 6];
+            spi.transfer_in_place(&mut buf)?;
+            Ok(buf)
+        })?;
         Ok(u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]))
     }
 
@@ -218,10 +240,7 @@ impl<SPI: SpiBus, OUT: OutputPin, IN: InputPin, IRQ: IrqPin> Lr2021<SPI, OUT, IN
 
     fn standby(&mut self) -> Result<(), Error> {
         // a NOP first pulls NSS low, which wakes the chip from sleep
-        let _ = self.nss.set_low();
-        let _ = self.spi.write(&CMD_NOP.to_be_bytes());
-        let _ = self.spi.flush();
-        let _ = self.nss.set_high();
+        self.spi_transaction(|spi| spi.write(&CMD_NOP.to_be_bytes()))?;
         self.write(CMD_SET_STANDBY, &[STANDBY_RC])
     }
 
@@ -396,11 +415,10 @@ impl<SPI: SpiBus, OUT: OutputPin, IN: InputPin, IRQ: IrqPin> LoraRadio for Lr202
             let mut frame = RxFrame { data: [0; 256], len, rssi: 0.0, snr: 0.0 };
             // the FIFO read is a single transaction without status bytes
             self.wait_busy(50)?;
-            let _ = self.nss.set_low();
-            let _ = self.spi.write(&CMD_READ_RX_FIFO.to_be_bytes());
-            let _ = self.spi.transfer_in_place(&mut frame.data[..len]);
-            let _ = self.spi.flush();
-            let _ = self.nss.set_high();
+            self.spi_transaction(|spi| {
+                spi.write(&CMD_READ_RX_FIFO.to_be_bytes())?;
+                spi.transfer_in_place(&mut frame.data[..len])
+            })?;
             let mut st = [0u8; 6];
             self.read(CMD_GET_LORA_PACKET_STATUS, &[], &mut st)?;
             frame.snr = (st[2] as i8) as f32 / 4.0;
@@ -518,12 +536,10 @@ impl<SPI: SpiBus, OUT: OutputPin, IN: InputPin, IRQ: IrqPin> LoraRadio for Lr202
     fn sleep(&mut self) -> Result<(), Error> {
         self.standby()?;
         // configuration retained, no wake-up timer; BUSY stays high in sleep, so no wait after
-        let _ = self.nss.set_low();
-        let _ = self.spi.write(&CMD_SET_SLEEP.to_be_bytes());
-        let _ = self.spi.write(&[0x02, 0, 0, 0, 0]);
-        let _ = self.spi.flush();
-        let _ = self.nss.set_high();
-        Ok(())
+        self.spi_transaction(|spi| {
+            spi.write(&CMD_SET_SLEEP.to_be_bytes())?;
+            spi.write(&[0x02, 0, 0, 0, 0])
+        })
     }
 
     fn params(&self) -> RadioParams {
