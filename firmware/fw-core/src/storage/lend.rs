@@ -7,7 +7,7 @@
 //! behind a header written last. While the header is there the data lives in the area: the store
 //! reads the newest record of each kind and appends what changes (a contact list or an advert
 //! only while room is left for the small blobs). Giving the partition back ([`Store::take_back`])
-//! writes it anew from the records, then erases the header: a power loss on the way repeats it.
+//! writes it anew from the records, then clears the header's magic: a power loss on the way repeats it.
 //!
 //! With lending the partition keeps its adverts in a short ring (only the newest are worth
 //! moving) and marks its layout (`CompBlob::Layout`). Data laid out before ([`Before`]: with the
@@ -377,9 +377,27 @@ impl<F: NorFlash> Store<F> {
             self.lending.as_mut().unwrap().head = head;
             return false;
         }
-        // home again: the area's header goes (the rest is erased by the next lending)
-        let header = self.lending.as_ref().unwrap().area[0].0;
-        self.erase_sector(header)
+        // Home is complete. Only clear the marker: erasing this page could damage rescue
+        // records while leaving its magic intact. Any changed magic bit selects home at
+        // the next boot; an unchanged marker still selects the intact rescue copy.
+        let retired = self.rescue_write(0, &[0; 8]);
+        if !retired {
+            self.resolve_rescue_header(head.unwrap());
+        }
+        retired
+    }
+
+    /// An error can arrive after the marker was programmed. Follow the same copy as a
+    /// cold mount, or refuse further appends if its state cannot be read. The latter is
+    /// conservative for generic flash drivers; the NVMC reads this in-bounds header directly.
+    fn resolve_rescue_header(&mut self, next: u32) {
+        let header = self.rescue_read(0, HEADER_MAGIC.len());
+        let l = self.lending.as_mut().unwrap();
+        l.head = match header {
+            Some(header) if header == HEADER_MAGIC => Some(next),
+            Some(_) => None,
+            None => Some(l.capacity()),
+        };
     }
 
     /// What is used of the area and its size, while the partition is lent.
@@ -479,6 +497,7 @@ impl<F: NorFlash> Store<F> {
         header[8..12].copy_from_slice(&1u32.to_le_bytes());
         if !self.rescue_write(0, &header) {
             warn!("companion data: could not write rescue header");
+            self.resolve_rescue_header(at);
             return false;
         }
         self.lending.as_mut().unwrap().head = Some(at);
