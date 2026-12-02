@@ -33,7 +33,8 @@ pub struct Fix {
     pub heard: u8,
     /// The strongest of those signals, in dB-Hz (0: none heard).
     pub best_snr: u8,
-    /// UTC in seconds since 1970, once a sentence has carried the date.
+    /// UTC in seconds since 1970. The parser supplies it only from a complete valid RMC;
+    /// [`latest`] keeps that coherent UTC available until the RMC's own freshness deadline.
     pub time: Option<u32>,
 }
 
@@ -82,10 +83,6 @@ pub struct Nmea {
     line: [u8; LINE_MAX],
     len: usize,
     fix: Fix,
-    /// Days since 1970, from the latest RMC.
-    days: Option<u32>,
-    /// Seconds since midnight, from the latest GGA or RMC.
-    day_secs: Option<u32>,
     last_rmc: Option<Option<u32>>,
     /// Satellites by constellation (talker), from the GSV sentences of each.
     sky: [Sky; 6],
@@ -103,8 +100,6 @@ impl Nmea {
             line: [0; LINE_MAX],
             len: 0,
             fix: Fix { valid: false, lat: 0, lon: 0, alt_mm: 0, satellites: 0, in_view: 0, heard: 0, best_snr: 0, time: None },
-            days: None,
-            day_secs: None,
             last_rmc: None,
             sky: [Sky { talker: [0; 2], in_view: 0, heard: 0, best_snr: 0, heard_now: 0, best_now: 0 }; 6],
         }
@@ -161,7 +156,6 @@ impl Nmea {
         self.last_rmc = match kind {
             // time, lat, N/S, lon, E/W, quality, satellites, HDOP, altitude, M, ...
             b"GGA" => {
-                self.day_secs = time_of_day(f[0]).or(self.day_secs);
                 self.fix.valid = matches!(f[5], [b'1'..=b'5', ..]);
                 self.position(f[1], f[2], f[3], f[4]);
                 if let Some(n) = number(f[6], 0) {
@@ -174,10 +168,8 @@ impl Nmea {
             }
             // time, status, lat, N/S, lon, E/W, speed, course, date, ...
             b"RMC" => {
-                self.day_secs = time_of_day(f[0]).or(self.day_secs);
                 self.fix.valid = f[1] == b"A";
                 self.position(f[2], f[3], f[4], f[5]);
-                self.days = date(f[8]).or(self.days);
                 let utc = if self.fix.valid && talker.len() == 2 && line[star + 1..].len() == 2 {
                     rmc_utc(f[0], f[8])
                 } else {
@@ -218,10 +210,11 @@ impl Nmea {
             }
             _ => return false,
         };
-        self.fix.time = match (self.days, self.day_secs) {
-            (Some(d), Some(s)) => Some(d * 86_400 + s),
-            _ => None,
-        };
+        // UTC comes only from the RMC that carried both its time and date. A GGA has no date, so
+        // pairing it with a date cached from an earlier RMC would mix sentences (and at midnight
+        // report the previous day); keeping the cached time would also let later GGA/GSV updates
+        // re-report it as fresh.
+        self.fix.time = self.last_rmc.flatten();
         true
     }
 
@@ -360,24 +353,62 @@ impl RmcLock {
     }
 }
 
-/// The latest reading and when it came.
-static LATEST: Mutex<CriticalSectionRawMutex, Cell<Option<(Fix, u64)>>> = Mutex::new(Cell::new(None));
+/// Diagnostics and coherent RMC time have independent freshness deadlines. A GGA/GSV burst
+/// must neither hide a recent RMC from the main loop nor make an old RMC look fresh again.
+#[derive(Clone, Copy)]
+struct LatestFix {
+    reading: Option<(Fix, u64)>,
+    rmc: Option<(u32, u64)>,
+}
 
-/// From the board's serial task: a new reading.
-pub fn publish(fix: Fix) {
+impl LatestFix {
+    const EMPTY: Self = Self { reading: None, rmc: None };
+
+    fn publish_at(&mut self, fix: Fix, rmc: Option<Option<u32>>, now: u64) {
+        self.reading = Some((fix, now));
+        if let Some(utc) = rmc {
+            // An invalid RMC clears UTC, including status A with malformed time/date.
+            self.rmc = utc.map(|utc| (utc, now));
+        }
+    }
+
+    fn latest_at(&self, now: u64) -> Option<Fix> {
+        let (mut fix, _) = self.reading.filter(|(_, at)| now.saturating_sub(*at) < FRESH_MS)?;
+        fix.time = self.rmc.filter(|(_, at)| now.saturating_sub(*at) < FRESH_MS).map(|(utc, _)| utc);
+        Some(fix)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::EMPTY;
+    }
+}
+
+static LATEST: Mutex<CriticalSectionRawMutex, Cell<LatestFix>> = Mutex::new(Cell::new(LatestFix::EMPTY));
+
+/// From the board's serial task: a new reading and its [`Nmea::last_rmc`] classification.
+pub fn publish(fix: Fix, rmc: Option<Option<u32>>) {
     let now = Instant::now().as_millis();
-    LATEST.lock(|l| l.set(Some((fix, now))));
+    LATEST.lock(|l| {
+        let mut latest = l.get();
+        latest.publish_at(fix, rmc, now);
+        l.set(latest);
+    });
 }
 
 /// The receiver went off: forget its readings.
 pub fn clear() {
-    LATEST.lock(|l| l.set(None));
+    LATEST.lock(|l| {
+        let mut latest = l.get();
+        latest.clear();
+        l.set(latest);
+    });
 }
 
-/// The latest reading, if the receiver is talking.
+/// The latest reading, if the receiver is talking. A recent RMC's UTC stays available through
+/// later GGA/GSV readings, then expires with the RMC rather than with the diagnostics.
 pub fn latest() -> Option<Fix> {
     let now = Instant::now().as_millis();
-    LATEST.lock(|l| l.get()).filter(|(_, at)| now.saturating_sub(*at) < FRESH_MS).map(|(f, _)| f)
+    LATEST.lock(|l| l.get().latest_at(now))
 }
 
 #[cfg(test)]
@@ -467,14 +498,164 @@ mod tests {
         assert_eq!(n.last_rmc(), Some(Some(last)));
 
         let gsv = with_checksum("$GPGSV,1,1,01,01,40,083,46*00");
-        assert_eq!(feed(&mut n, &gsv).unwrap().time, Some(last));
+        assert_eq!(feed(&mut n, &gsv).unwrap().time, None);
         assert_eq!(n.last_rmc(), None);
         let gga = with_checksum("$GNGGA,000000,5501.2345,N,07324.5678,E,1,08,0.9,120.5,M,46.9,M,,*00");
-        assert!(feed(&mut n, &gga).unwrap().time.is_some());
+        assert_eq!(feed(&mut n, &gga).unwrap().time, None);
         assert_eq!(n.last_rmc(), None);
 
         rmc(&mut n, "000000", "A", "010127");
         assert_eq!(n.last_rmc(), Some(Some(last + 1)));
+    }
+
+    #[test]
+    fn midnight_rmc_followed_by_gga_does_not_mix_dates() {
+        let mut n = Nmea::new();
+        // 2026-11-30 23:59:59 UTC.
+        let last = rmc(&mut n, "235959.00", "A", "301126");
+        assert!(last.valid);
+        assert_eq!(last.time, Some(1_796_083_199));
+
+        // The next second arrives in a GGA, which has no date: it must not be dated with the
+        // previous RMC's date (that used to report 2026-11-30 00:00:00, 86_399 s in the past).
+        let gga = with_checksum("$GNGGA,000000,5501.2345,N,07324.5678,E,1,09,0.8,130.5,M,46.9,M,,*00");
+        let fix = feed(&mut n, &gga).unwrap();
+        assert!(fix.valid);
+        assert_eq!(fix.time, None);
+        assert_eq!((fix.lat, fix.lon), (55_020_575, 73_409_463));
+        assert_eq!((fix.alt_mm, fix.satellites), (130_500, 9));
+
+        // The next RMC carries its own date, so midnight advances by exactly one second.
+        let next = rmc(&mut n, "000000.00", "A", "011226");
+        assert_eq!(next.time, Some(1_796_083_200));
+    }
+
+    #[test]
+    fn gga_time_without_a_date_never_becomes_utc() {
+        let mut n = Nmea::new();
+        let gga = with_checksum("$GNGGA,000000,5501.2345,N,07324.5678,E,1,07,0.9,120.5,M,46.9,M,,*00");
+        let fix = feed(&mut n, &gga).unwrap();
+        assert!(fix.valid);
+        assert_eq!(fix.time, None);
+        assert_eq!((fix.alt_mm, fix.satellites), (120_500, 7));
+
+        // The RMC that follows supplies both its own time and date.
+        let first_rmc = rmc(&mut n, "235959.00", "A", "301126");
+        assert_eq!(first_rmc.time, Some(1_796_083_199));
+    }
+
+    #[test]
+    fn invalid_or_incomplete_rmc_clears_the_reported_time() {
+        let mut n = Nmea::new();
+        let valid = rmc(&mut n, "235959.00", "A", "301126");
+        assert_eq!(valid.time, Some(1_796_083_199));
+        assert_eq!(n.last_rmc(), Some(Some(1_796_083_199)));
+
+        for (time, status, date) in [
+            ("235959.00", "V", "301126"), // invalid status
+            ("235959.00", "A", ""),       // no date
+            ("", "A", "301126"),          // no time
+            ("235959.00", "A", "311126"), // April/November 31 normalizes: rejected
+            ("235960.00", "A", "301126"), // leap-second form rejected
+            ("235959.00", "A", "30112"),  // truncated date
+        ] {
+            let fix = rmc(&mut n, time, status, date);
+            assert_eq!(fix.time, None, "{time},{status},{date}");
+            assert_eq!(n.last_rmc(), Some(None), "{time},{status},{date}");
+        }
+
+        // A later valid RMC reports a fresh time instead of reviving the old one.
+        let next = rmc(&mut n, "000000.00", "A", "011226");
+        assert_eq!(next.time, Some(1_796_083_200));
+    }
+
+    #[test]
+    fn gga_and_gsv_diagnostics_do_not_refresh_an_old_rmc_time() {
+        let mut n = Nmea::new();
+        let first_rmc = rmc(&mut n, "235959.00", "A", "301126");
+        assert!(first_rmc.time.is_some());
+
+        let gga = with_checksum("$GNGGA,000000,5501.2345,N,07324.5678,E,1,08,0.9,120.5,M,46.9,M,,*00");
+        let fix = feed(&mut n, &gga).unwrap();
+        assert_eq!(fix.time, None);
+        assert!(fix.valid);
+        assert_eq!((fix.lat, fix.lon, fix.alt_mm, fix.satellites), (55_020_575, 73_409_463, 120_500, 8));
+
+        let gsv = with_checksum("$GPGSV,1,1,02,01,40,083,46,05,54,157,30*00");
+        let fix = feed(&mut n, &gsv).unwrap();
+        assert_eq!(fix.time, None);
+        assert_eq!((fix.in_view, fix.heard, fix.best_snr), (2, 2, 46));
+        // Position, altitude, satellite counts and fix validity survive the diagnostics.
+        assert!(fix.valid);
+        assert_eq!((fix.lat, fix.lon, fix.alt_mm, fix.satellites), (55_020_575, 73_409_463, 120_500, 8));
+        assert_eq!(n.last_rmc(), None);
+    }
+
+    #[test]
+    fn latest_keeps_a_recent_rmc_time_through_diagnostics_and_expires_it() {
+        let mut latest = LatestFix::EMPTY;
+        let mut n = Nmea::new();
+        let rmc_fix = rmc(&mut n, "235959.00", "A", "301126");
+        latest.publish_at(rmc_fix, n.last_rmc(), 0);
+
+        let gga = with_checksum("$GNGGA,000000,5501.2345,N,07324.5678,E,1,08,0.9,120.5,M,46.9,M,,*00");
+        let gga_fix = feed(&mut n, &gga).unwrap();
+        latest.publish_at(gga_fix, n.last_rmc(), 10);
+        let gsv = with_checksum("$GPGSV,1,1,02,01,40,083,46,05,54,157,30*00");
+        latest.publish_at(feed(&mut n, &gsv).unwrap(), n.last_rmc(), 20);
+        let fix = latest.latest_at(30).unwrap();
+        assert_eq!(fix.time, Some(1_796_083_199), "RMC survives the UART burst before the main loop polls");
+        assert_eq!((fix.alt_mm, fix.satellites, fix.in_view, fix.heard), (120_500, 8, 2, 2));
+
+        // Fresh diagnostics must not extend the RMC's deadline, including its exact boundary.
+        latest.publish_at(gga_fix, None, FRESH_MS - 1);
+        assert_eq!(latest.latest_at(FRESH_MS - 1).unwrap().time, Some(1_796_083_199));
+        latest.publish_at(gga_fix, None, FRESH_MS);
+        assert_eq!(latest.latest_at(FRESH_MS).unwrap().time, None);
+
+        // A new coherent RMC renews UTC; silence then expires the entire reading.
+        let next = rmc(&mut n, "000004.00", "A", "011226");
+        latest.publish_at(next, n.last_rmc(), FRESH_MS);
+        assert_eq!(latest.latest_at(FRESH_MS).unwrap().time, Some(1_796_083_204));
+        assert!(latest.latest_at(2 * FRESH_MS).is_none());
+    }
+
+    #[test]
+    fn invalid_and_malformed_rmc_clear_cached_utc_immediately() {
+        for (time, status, date) in [("000000", "V", "011226"), ("000000", "A", "01122"), ("", "A", "011226")] {
+            let mut latest = LatestFix::EMPTY;
+            let mut n = Nmea::new();
+            let good = rmc(&mut n, "235959", "A", "301126");
+            latest.publish_at(good, n.last_rmc(), 0);
+            assert!(latest.latest_at(0).unwrap().time.is_some());
+
+            let bad = rmc(&mut n, time, status, date);
+            assert_eq!(n.last_rmc(), Some(None));
+            latest.publish_at(bad, n.last_rmc(), 1);
+            assert_eq!(latest.latest_at(1).unwrap().time, None, "{time},{status},{date}");
+
+            // A valid GGA cannot revive the time rejected by the RMC.
+            let gga = with_checksum("$GNGGA,000000,5501.2345,N,07324.5678,E,1,08,0.9,120.5,M,46.9,M,,*00");
+            latest.publish_at(feed(&mut n, &gga).unwrap(), n.last_rmc(), 2);
+            assert!(latest.latest_at(2).unwrap().valid);
+            assert_eq!(latest.latest_at(2).unwrap().time, None);
+        }
+    }
+
+    #[test]
+    fn clearing_latest_drops_both_diagnostics_and_rmc_time() {
+        let mut latest = LatestFix::EMPTY;
+        let mut n = Nmea::new();
+        let good = rmc(&mut n, "235959", "A", "301126");
+        latest.publish_at(good, n.last_rmc(), 0);
+        assert!(latest.latest_at(0).unwrap().time.is_some());
+        latest.clear();
+        assert!(latest.latest_at(1).is_none());
+
+        let gga = with_checksum("$GNGGA,000000,5501.2345,N,07324.5678,E,1,08,0.9,120.5,M,46.9,M,,*00");
+        latest.publish_at(feed(&mut n, &gga).unwrap(), n.last_rmc(), 2);
+        assert!(latest.latest_at(2).unwrap().valid);
+        assert_eq!(latest.latest_at(2).unwrap().time, None);
     }
 
     #[test]
