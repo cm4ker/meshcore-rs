@@ -152,10 +152,12 @@ impl Companion {
                 let ts = u32_at(3);
                 if txt_type != TXT_TYPE_PLAIN {
                     self.write_err(ERR_CODE_UNSUPPORTED_CMD);
-                } else if idx < MAX_GROUP_CHANNELS && self.send_group_message(ctx, ts, idx, &frame[7..]) {
+                } else if idx >= MAX_GROUP_CHANNELS {
+                    self.write_err(ERR_CODE_NOT_FOUND);
+                } else if self.send_group_message(ctx, ts, idx, &frame[7..]) {
                     self.write_ok();
                 } else {
-                    self.write_err(ERR_CODE_NOT_FOUND);
+                    self.write_err(ERR_CODE_TABLE_FULL);
                 }
             }
             CMD_SEND_CHANNEL_DATA => {
@@ -234,13 +236,17 @@ impl Companion {
             }
             CMD_SEND_SELF_ADVERT => match self.self_advert(ctx) {
                 Some(pkt) => {
-                    if len >= 2 && frame[1] == 1 {
+                    let sent = if len >= 2 && frame[1] == 1 {
                         let key = TransportKey(self.prefs.default_scope_key);
-                        self.send_flood_with_key(ctx, key, pkt, 0);
+                        self.send_flood_with_key(ctx, key, pkt, 0)
                     } else {
-                        ctx.send_zero_hop(pkt, 0);
+                        ctx.send_zero_hop(pkt, 0)
+                    };
+                    if sent {
+                        self.write_ok();
+                    } else {
+                        self.write_err(ERR_CODE_TABLE_FULL);
                     }
-                    self.write_ok();
                 }
                 None => self.write_err(ERR_CODE_TABLE_FULL),
             },
@@ -487,8 +493,11 @@ impl Companion {
                 let path = frame[2..i].to_vec();
                 match ctx.create_raw_data(&frame[i..]) {
                     Some(pkt) => {
-                        ctx.send_direct(pkt, path_len, &path, 0);
-                        self.write_ok();
+                        if ctx.send_direct(pkt, path_len, &path, 0) {
+                            self.write_ok();
+                        } else {
+                            self.write_err(ERR_CODE_TABLE_FULL);
+                        }
                     }
                     None => self.write_err(ERR_CODE_TABLE_FULL),
                 }
@@ -662,7 +671,9 @@ impl Companion {
                 let tag = u32_at(1);
                 let pkt = ctx.create_trace(tag, u32_at(5), flags);
                 let t = ctx.radio.est_airtime_ms(pkt.payload_len + path_len + 2);
-                ctx.send_direct(pkt, path_len as u8, &frame[10..], 0);
+                if !ctx.send_direct(pkt, path_len as u8, &frame[10..], 0) {
+                    return self.write_err(ERR_CODE_TABLE_FULL);
+                }
                 let est = Self::calc_direct_timeout(t, (path_len >> path_sz) as u8);
                 self.write_sent(Sent::Direct, tag, est);
             }
@@ -853,8 +864,11 @@ impl Companion {
             }
             CMD_SEND_CONTROL_DATA if len >= 2 && frame[1] & 0x80 != 0 => match ctx.create_control_data(&frame[1..]) {
                 Some(pkt) => {
-                    ctx.send_zero_hop(pkt, 0);
-                    self.write_ok();
+                    if ctx.send_zero_hop(pkt, 0) {
+                        self.write_ok();
+                    } else {
+                        self.write_err(ERR_CODE_TABLE_FULL);
+                    }
                 }
                 None => self.write_err(ERR_CODE_TABLE_FULL),
             },
@@ -880,8 +894,11 @@ impl Companion {
             }
             CMD_SEND_RAW_PACKET if len >= 4 => match Packet::parse(&frame[2..]) {
                 Some(pkt) => {
-                    ctx.send_packet(Box::new(pkt), frame[1], 0);
-                    self.write_ok();
+                    if ctx.send_packet(Box::new(pkt), frame[1], 0) {
+                        self.write_ok();
+                    } else {
+                        self.write_err(ERR_CODE_TABLE_FULL);
+                    }
                 }
                 None => self.write_err(ERR_CODE_ILLEGAL_ARG),
             },
@@ -913,7 +930,7 @@ impl Companion {
         let secret = self.secret_of(ctx, idx);
         let id = self.contacts[idx].id;
         let pkt = ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, &secret, &temp)?;
-        let (sent, est) = self.send_with_timeout(ctx, idx, pkt);
+        let (sent, est) = self.send_with_timeout(ctx, idx, pkt)?;
         Some((sent, u32::from_le_bytes(ack), est))
     }
 
@@ -1009,7 +1026,9 @@ impl Companion {
                 let Some(pkt) = ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, &secret, &temp[..total_len]) else {
                     return self.write_err(ERR_CODE_TABLE_FULL);
                 };
-                let (sent, est_timeout) = self.send_with_timeout(ctx, idx, pkt);
+                let Some((sent, est_timeout)) = self.send_with_timeout(ctx, idx, pkt) else {
+                    return self.write_err(ERR_CODE_TABLE_FULL);
+                };
                 let expected_ack = u32::from_le_bytes(ack);
                 let contact = self.contacts[idx].id.pub_key;
                 self.record_expected_ack(ctx.now, expected_ack, contact);
@@ -1042,10 +1061,11 @@ impl Companion {
         let secret = self.secret_of(ctx, idx);
         let id = self.contacts[idx].id;
         let pkt = ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, &secret, &temp)?;
-        Some(self.send_with_timeout(ctx, idx, pkt))
+        self.send_with_timeout(ctx, idx, pkt)
     }
 
-    /// `sendGroupMessage`: "<name>: <text>" on a channel.
+    /// `sendGroupMessage`: "<name>: <text>" on a channel. `false` when the outbound queue
+    /// rejected it.
     fn send_group_message(&mut self, ctx: &mut MeshCtx, timestamp: u32, channel_idx: usize, text: &[u8]) -> bool {
         let mut temp = timestamp.to_le_bytes().to_vec();
         temp.push(TXT_TYPE_PLAIN);
@@ -1056,10 +1076,7 @@ impl Companion {
         temp.extend_from_slice(&text[..n]);
         let ch = self.channels[channel_idx].group();
         match ctx.create_group_datagram(PAYLOAD_TYPE_GRP_TXT, &ch, &temp) {
-            Some(pkt) => {
-                self.send_flood_scoped(ctx, pkt, 0);
-                true
-            }
+            Some(pkt) => self.send_flood_scoped(ctx, pkt, 0),
             None => false,
         }
     }
@@ -1074,11 +1091,10 @@ impl Companion {
             return false;
         };
         if path_len == OUT_PATH_UNKNOWN {
-            self.send_flood_scoped(ctx, pkt, 0);
+            self.send_flood_scoped(ctx, pkt, 0)
         } else {
-            ctx.send_direct(pkt, path_len, path, 0);
+            ctx.send_direct(pkt, path_len, path, 0)
         }
-        true
     }
 
     /// `sendLogin`: ANON_REQ with the password (and `sync_since` for a room server).
@@ -1091,7 +1107,7 @@ impl Companion {
         let secret = self.secret_of(ctx, idx);
         let id = self.contacts[idx].id;
         let pkt = ctx.create_anon_datagram(&id, &secret, &temp)?;
-        Some(self.send_with_timeout(ctx, idx, pkt))
+        self.send_with_timeout(ctx, idx, pkt)
     }
 
     fn send_anon_req(&mut self, ctx: &mut MeshCtx, idx: usize, data: &[u8]) -> Option<(Sent, u32, u32)> {
@@ -1101,7 +1117,7 @@ impl Companion {
         let secret = self.secret_of(ctx, idx);
         let id = self.contacts[idx].id;
         let pkt = ctx.create_anon_datagram(&id, &secret, &temp)?;
-        let (sent, est) = self.send_with_timeout(ctx, idx, pkt);
+        let (sent, est) = self.send_with_timeout(ctx, idx, pkt)?;
         Some((sent, tag, est))
     }
 
@@ -1116,7 +1132,7 @@ impl Companion {
         let secret = self.secret_of(ctx, idx);
         let id = self.contacts[idx].id;
         let pkt = ctx.create_datagram(PAYLOAD_TYPE_REQ, &id, &secret, &temp)?;
-        let (sent, est) = self.send_with_timeout(ctx, idx, pkt);
+        let (sent, est) = self.send_with_timeout(ctx, idx, pkt)?;
         Some((sent, tag, est))
     }
 
@@ -1136,8 +1152,7 @@ impl Companion {
         let Some(pkt) = Packet::parse(&raw) else {
             return false;
         };
-        ctx.send_zero_hop_scoped(Box::new(pkt), [0, 0], 0);
-        true
+        ctx.send_zero_hop_scoped(Box::new(pkt), [0, 0], 0)
     }
 
     /// Process an advert packet from the app as if it had been received flood-mode.

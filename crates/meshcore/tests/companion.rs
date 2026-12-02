@@ -131,6 +131,71 @@ fn txt_msg(to: &[u8; 32], text: &str) -> Vec<u8> {
     f
 }
 
+/// The ACK tag `send_message` expects for a plain text message.
+fn text_ack(m: &Mesh<Companion>, timestamp: u32, attempt: u8, text: &str) -> u32 {
+    let mut temp = timestamp.to_le_bytes().to_vec();
+    temp.push(attempt & 3);
+    temp.extend_from_slice(text.as_bytes());
+    let mut ack = [0u8; 4];
+    meshcore::crypto::sha256(&mut ack, &[&temp, m.ctx.self_id.pub_key()]);
+    u32::from_le_bytes(ack)
+}
+
+/// The ACK tag `SUB_SEND_PEER_DATA` expects.
+fn peer_ack(m: &Mesh<Companion>, timestamp: u32, attempt: u8, app_id: u16, payload: &[u8]) -> u32 {
+    let mut temp = timestamp.to_le_bytes().to_vec();
+    temp.push((TXT_TYPE_PEER_DATA << 2) | (attempt & 3));
+    temp.extend_from_slice(&app_id.to_le_bytes());
+    temp.push(payload.len() as u8);
+    temp.extend_from_slice(payload);
+    let ext_attempt = if attempt > 3 { attempt } else { 0 };
+    let mut ack = [0u8; 4];
+    meshcore::crypto::sha256(&mut ack, &[&temp, &[ext_attempt], m.ctx.self_id.pub_key()]);
+    u32::from_le_bytes(ack)
+}
+
+/// Give a known contact an out-path, as the app does with `CMD_ADD_UPDATE_CONTACT`.
+fn set_contact_path(m: &mut Mesh<Companion>, key: [u8; 32], path_len: u8, path: &[u8]) {
+    let mut c = cmd(m, &[CMD_GET_CONTACT_BY_KEY].iter().copied().chain(key).collect::<Vec<_>>()).remove(0);
+    assert_eq!(c[0], RESP_CODE_CONTACT);
+    c[0] = CMD_ADD_UPDATE_CONTACT;
+    c[35] = path_len;
+    c[36..36 + path.len()].copy_from_slice(path);
+    assert_eq!(cmd(m, &c), vec![vec![RESP_CODE_OK]]);
+}
+
+/// Fill the outbound queue to `n` entries with packets that are not due for a long time.
+fn fill_outbound_to(m: &mut Mesh<Companion>, n: usize) {
+    while m.ctx.outbound_len() < n {
+        let i = m.ctx.outbound_len() as u8;
+        let mut p = Packet::with_type(PAYLOAD_TYPE_ACK);
+        assert!(p.set_payload(&[i, 0xA5]));
+        assert!(m.ctx.send_packet(Box::new(p), 0, 1_000_000));
+    }
+    assert_eq!(m.ctx.outbound_len(), n);
+}
+
+/// Transmit everything queued, regardless of its scheduled time.
+fn drain_outbound(m: &mut Mesh<Companion>) {
+    let now = m.ctx.now + 2_000_000;
+    while m.tx_take(now).is_some() {
+        m.tx_done(now);
+    }
+    assert_eq!(m.ctx.outbound_len(), 0);
+}
+
+/// Inject a direct ACK into a node as if a peer had sent it.
+fn inject_ack(m: &mut Mesh<Companion>, ack: u32) {
+    let mut p = Packet::with_type(PAYLOAD_TYPE_ACK);
+    assert!(p.set_payload(&ack.to_le_bytes()));
+    p.set_route_type(ROUTE_TYPE_DIRECT);
+    p.path_len = 0;
+    let mut raw = [0u8; 255];
+    let n = p.write_to(&mut raw).unwrap();
+    let now = m.ctx.now + 1;
+    m.on_rx_frame(now, &raw[..n], 8.0, -70.0);
+}
+
 /// Pull the offline queue until NO_MORE_MESSAGES.
 fn sync_messages(m: &mut Mesh<Companion>) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
@@ -1440,6 +1505,300 @@ fn round_trip_manual_path() {
             // (`handleReturnPathRetry`)
             assert!(r.ctx.stats.n_sent_flood > floods, "the ACK floods");
             assert_eq!(back[35], 1, "Bob learns the way back after the flood");
+        }
+    }
+}
+
+#[test]
+fn outbound_queue_full_text_send_errors_without_ack_or_eviction() {
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    exchange_adverts(&mut air, &mut a, &mut b);
+    frames(&mut a);
+    frames(&mut b);
+    let bk = pub_key(&b);
+    set_contact_path(&mut a, bk, 0, &[]); // direct, zero hop
+    assert_eq!(a.ctx.outbound_len(), 0);
+
+    let mut tags = Vec::new();
+    for i in 0..32 {
+        let text = format!("msg-{i}");
+        let sent = cmd(&mut a, &txt_msg(&bk, &text));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][0], RESP_CODE_SENT, "send {i} is admitted");
+        tags.push(u32::from_le_bytes(sent[0][2..6].try_into().unwrap()));
+    }
+    assert_eq!(a.ctx.outbound_len(), 32);
+
+    let rejected_text = "msg-32";
+    let rejected = cmd(&mut a, &txt_msg(&bk, rejected_text));
+    assert_eq!(rejected, vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+    assert_eq!(a.ctx.outbound_len(), 32, "a rejected send does not change the queue");
+
+    // The rejected send creates no expected ACK...
+    let rejected_tag = text_ack(&a, T0 + 5, 0, rejected_text);
+    inject_ack(&mut a, rejected_tag);
+    assert!(only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED).is_empty());
+
+    // ...and does not advance the expected-ACK ring or evict any of the 32 accepted sends.
+    for tag in &tags {
+        inject_ack(&mut a, *tag);
+    }
+    let confirmed: Vec<u32> = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED)
+        .iter()
+        .map(|f| u32::from_le_bytes(f[1..5].try_into().unwrap()))
+        .collect();
+    assert_eq!(confirmed.len(), 32, "all 32 accepted sends still expect their ACK");
+    for tag in &tags {
+        assert!(confirmed.contains(tag));
+    }
+
+    // After freeing space the same send is admitted once and records its ACK.
+    drain_outbound(&mut a);
+    let retry_text = "retry";
+    let retry = cmd(&mut a, &txt_msg(&bk, retry_text));
+    assert_eq!(retry[0][0], RESP_CODE_SENT);
+    assert_eq!(a.ctx.outbound_len(), 1);
+    let retry_tag = text_ack(&a, T0 + 5, 0, retry_text);
+    inject_ack(&mut a, retry_tag);
+    let retry_confirmed = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED);
+    assert_eq!(retry_confirmed.len(), 1);
+    assert_eq!(&retry_confirmed[0][1..5], &retry_tag.to_le_bytes()[..]);
+}
+
+#[test]
+fn outbound_queue_full_flood_channel_and_request_sends_error() {
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    exchange_adverts(&mut air, &mut a, &mut b);
+    frames(&mut a);
+    frames(&mut b);
+    let bk = pub_key(&b); // no out-path yet: text goes flood
+    fill_outbound_to(&mut a, 32);
+
+    let rejected_text = "flood full";
+    assert_eq!(cmd(&mut a, &txt_msg(&bk, rejected_text)), vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+    assert_eq!(a.ctx.outbound_len(), 32);
+
+    // Channel text/data, control and raw data all report the queue-full error.
+    let mut chan = vec![CMD_SEND_CHANNEL_TXT_MSG, TXT_TYPE_PLAIN, 0, 0, 0, 0, 0];
+    chan.extend_from_slice(b"chan full");
+    assert_eq!(cmd(&mut a, &chan), vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+
+    let mut data = vec![CMD_SEND_CHANNEL_DATA, 0, OUT_PATH_UNKNOWN];
+    data.extend_from_slice(&0x0102u16.to_le_bytes());
+    data.extend_from_slice(&[1, 2, 3]);
+    assert_eq!(cmd(&mut a, &data), vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+
+    let control = vec![CMD_SEND_CONTROL_DATA, 0x80, 0x01];
+    assert_eq!(cmd(&mut a, &control), vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+    let raw = vec![CMD_SEND_RAW_DATA, 0, 1, 2, 3, 4];
+    assert_eq!(cmd(&mut a, &raw), vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+
+    // Bad type/channel still win over the full queue.
+    let mut bad_type = chan.clone();
+    bad_type[1] = TXT_TYPE_CLI_DATA;
+    assert_eq!(cmd(&mut a, &bad_type), vec![vec![RESP_CODE_ERR, ERR_CODE_UNSUPPORTED_CMD]]);
+    let mut bad_chan = chan.clone();
+    bad_chan[2] = MAX_GROUP_CHANNELS as u8;
+    assert_eq!(cmd(&mut a, &bad_chan), vec![vec![RESP_CODE_ERR, ERR_CODE_NOT_FOUND]]);
+    let mut bad_data_chan = data.clone();
+    bad_data_chan[1] = MAX_GROUP_CHANNELS as u8;
+    assert_eq!(cmd(&mut a, &bad_data_chan), vec![vec![RESP_CODE_ERR, ERR_CODE_NOT_FOUND]]);
+
+    // login/status/telemetry (send_with_timeout) propagate the rejection too.
+    let login = [CMD_SEND_LOGIN].iter().copied().chain(bk).chain(*b"pw").collect::<Vec<_>>();
+    assert_eq!(cmd(&mut a, &login), vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+    let status = [CMD_SEND_STATUS_REQ].iter().copied().chain(bk).collect::<Vec<_>>();
+    assert_eq!(cmd(&mut a, &status), vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+    let telemetry = [CMD_SEND_TELEMETRY_REQ, 0, 0, 0].iter().copied().chain(bk).collect::<Vec<_>>();
+    assert_eq!(cmd(&mut a, &telemetry), vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+    assert_eq!(a.ctx.outbound_len(), 32);
+
+    // Free space: the flood text is admitted and reports flood; the others succeed too.
+    drain_outbound(&mut a);
+    let sent = cmd(&mut a, &txt_msg(&bk, rejected_text));
+    assert_eq!(sent[0][0], RESP_CODE_SENT);
+    assert_eq!(sent[0][1], 1, "flood");
+    assert_eq!(a.ctx.outbound_len(), 1);
+
+    drain_outbound(&mut a);
+    assert_eq!(cmd(&mut a, &chan), vec![vec![RESP_CODE_OK]]);
+    assert_eq!(a.ctx.outbound_len(), 1);
+    drain_outbound(&mut a);
+    assert_eq!(cmd(&mut a, &data), vec![vec![RESP_CODE_OK]]);
+    assert_eq!(a.ctx.outbound_len(), 1);
+    drain_outbound(&mut a);
+    assert_eq!(cmd(&mut a, &control), vec![vec![RESP_CODE_OK]]);
+    assert_eq!(a.ctx.outbound_len(), 1);
+}
+
+#[test]
+fn outbound_queue_full_mcrs_peer_send_errors_without_ack() {
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    exchange_adverts(&mut air, &mut a, &mut b);
+    frames(&mut a);
+    frames(&mut b);
+    let bk = pub_key(&b);
+    set_contact_path(&mut a, bk, 0, &[]);
+    assert_eq!(a.ctx.outbound_len(), 0);
+    fill_outbound_to(&mut a, 32);
+
+    let build = |attempt: u8, ts: u32, app_id: u16, payload: &[u8]| {
+        let mut f = vec![CMD_MCRS, meshcore::mcrs::SUB_SEND_PEER_DATA, attempt];
+        f.extend_from_slice(&ts.to_le_bytes());
+        f.extend_from_slice(&bk[..6]);
+        f.extend_from_slice(&app_id.to_le_bytes());
+        f.extend_from_slice(payload);
+        f
+    };
+    let (ts, payload) = (1_700_000_400u32, [1u8, 2, 3]);
+    assert_eq!(
+        cmd(&mut a, &build(0, ts, 0x0100, &payload)),
+        vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]
+    );
+    assert_eq!(a.ctx.outbound_len(), 32);
+    let rejected_peer_tag = peer_ack(&a, ts, 0, 0x0100, &payload);
+    inject_ack(&mut a, rejected_peer_tag);
+    assert!(only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED).is_empty());
+
+    // Validation still wins while the queue is full.
+    assert_eq!(
+        cmd(&mut a, &build(0, ts, 0, &payload)),
+        vec![vec![RESP_CODE_ERR, ERR_CODE_ILLEGAL_ARG]]
+    );
+    assert_eq!(a.ctx.outbound_len(), 32);
+
+    // Retry after freeing space: admitted, then its ACK confirms.
+    drain_outbound(&mut a);
+    let (ts2, payload2) = (ts + 1, [4u8, 5]);
+    let retry = cmd(&mut a, &build(1, ts2, 0x0100, &payload2));
+    assert_eq!(retry[0][0], RESP_CODE_MCRS);
+    assert_eq!(retry[0][1], meshcore::mcrs::SUB_SEND_PEER_DATA);
+    assert_eq!(retry[0][2], 0, "direct");
+    assert_eq!(a.ctx.outbound_len(), 1);
+    let tag = u32::from_le_bytes(retry[0][3..7].try_into().unwrap());
+    assert_eq!(tag, peer_ack(&a, ts2, 1, 0x0100, &payload2));
+    inject_ack(&mut a, tag);
+    let confirmed = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED);
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(&confirmed[0][1..5], &tag.to_le_bytes()[..]);
+}
+
+#[test]
+fn rejected_request_keeps_an_earlier_pending_login() {
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut r = repeater(9);
+    r.app.start(&mut r.ctx); // boot advert after 16 s
+    air.run(&mut [&mut a, &mut r], 20_000);
+    let rk = pub_key(&r);
+    assert!(a.app.lookup_contact(&rk).is_some(), "repeater advert added");
+    frames(&mut a);
+
+    // An earlier login is pending. Its reply is still in flight: it is only sent once the queue
+    // drains below, so the rejection happens while that pending login must survive.
+    let mut login = vec![CMD_SEND_LOGIN];
+    login.extend_from_slice(&rk);
+    login.extend_from_slice(b"password");
+    let sent = cmd(&mut a, &login);
+    assert_eq!(sent[0][0], RESP_CODE_SENT);
+    assert_eq!(&sent[0][2..6], &rk[..4], "login tag is the contact prefix");
+
+    // Fill the queue without flushing it (the fillers are not due for a long time).
+    fill_outbound_to(&mut a, 32);
+
+    // A request of another type while the queue is full: rejected, and it must not clear the
+    // pending login of the earlier request.
+    let status = [CMD_SEND_STATUS_REQ].iter().copied().chain(rk).collect::<Vec<_>>();
+    assert_eq!(cmd(&mut a, &status), vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+    assert_eq!(a.ctx.outbound_len(), 32, "the rejected request changes the queue");
+
+    // The earlier login still goes out; its valid encrypted reply must still confirm.
+    air.run(&mut [&mut a, &mut r], 10_000);
+    let f = frames(&mut a);
+    let ok = only(&f, PUSH_CODE_LOGIN_SUCCESS);
+    assert_eq!(ok.len(), 1, "pending login survived the rejected request");
+    assert_eq!(&ok[0][2..8], &rk[..6]);
+    assert!(
+        only(&f, PUSH_CODE_BINARY_RESPONSE).is_empty(),
+        "the login reply was matched to the pending login, not passed through as a binary response"
+    );
+}
+
+#[test]
+fn round_trip_path_payload_admission_at_queue_30_31_32() {
+    for fill in [30usize, 31, 32] {
+        let mut air = Air::new();
+        air.link(0, 1);
+        let mut a = companion(1, "Alice");
+        let mut b = companion(2, "Bob");
+        exchange_adverts(&mut air, &mut a, &mut b);
+        frames(&mut a);
+        frames(&mut b);
+
+        let mut cli = vec![CMD_RUN_CLI_COMMAND];
+        cli.extend_from_slice(b"set rtpath on");
+        assert_eq!(cmd(&mut a, &cli)[0][1..], *b"OK");
+        let bk = pub_key(&b);
+        set_contact_path(&mut a, bk, 0, &[]); // direct, zero hop; rt_pending = true
+        assert_eq!(a.ctx.outbound_len(), 0);
+
+        fill_outbound_to(&mut a, fill);
+        let base = a.ctx.now;
+        let text = "queued path";
+        let sent = cmd(&mut a, &txt_msg(&bk, text));
+        if fill == 30 {
+            assert_eq!(sent[0][0], RESP_CODE_SENT);
+            assert_eq!(a.ctx.outbound_len(), 32, "PATH and payload both fit");
+            let types: Vec<u8> = a.ctx.outbound().map(|p| p.payload_type()).collect();
+            assert_eq!(&types[30..], &[PAYLOAD_TYPE_PATH, PAYLOAD_TYPE_TXT_MSG]);
+
+            // PATH goes first, the payload waits the round-trip gap.
+            let first = a.tx_take(base).expect("PATH is due first");
+            assert_eq!(Packet::parse(first.bytes()).unwrap().payload_type(), PAYLOAD_TYPE_PATH);
+            a.tx_done(base);
+            assert!(a.tx_take(base + 299).is_none(), "payload waits 300 ms");
+            let second = a.tx_take(base + 300).expect("payload is due after 300 ms");
+            assert_eq!(Packet::parse(second.bytes()).unwrap().payload_type(), PAYLOAD_TYPE_TXT_MSG);
+            a.tx_done(base + 300);
+
+            let payload_tag = text_ack(&a, T0 + 5, 0, text);
+            inject_ack(&mut a, payload_tag);
+            assert_eq!(only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED).len(), 1);
+            drain_outbound(&mut a);
+        } else {
+            assert_eq!(sent, vec![vec![RESP_CODE_ERR, ERR_CODE_TABLE_FULL]]);
+            assert_eq!(a.ctx.outbound_len(), 32);
+            let types: Vec<u8> = a.ctx.outbound().map(|p| p.payload_type()).collect();
+            if fill == 31 {
+                assert_eq!(types[31], PAYLOAD_TYPE_PATH, "PATH was admitted, the payload was not");
+            } else {
+                assert_eq!(types[31], PAYLOAD_TYPE_ACK, "PATH rejected: queue unchanged");
+            }
+
+            // A rejected payload records no expected ACK.
+            let rejected_payload_tag = text_ack(&a, T0 + 5, 0, text);
+            inject_ack(&mut a, rejected_payload_tag);
+            assert!(only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED).is_empty());
+
+            drain_outbound(&mut a);
+            let retry = cmd(&mut a, &txt_msg(&bk, text));
+            assert_eq!(retry[0][0], RESP_CODE_SENT);
+            let types: Vec<u8> = a.ctx.outbound().map(|p| p.payload_type()).collect();
+            if fill == 31 {
+                assert_eq!(types, vec![PAYLOAD_TYPE_TXT_MSG], "PATH already sent: only the payload retries");
+            } else {
+                assert_eq!(types, vec![PAYLOAD_TYPE_PATH, PAYLOAD_TYPE_TXT_MSG], "rejected PATH stays pending");
+            }
         }
     }
 }

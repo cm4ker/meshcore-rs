@@ -1131,42 +1131,42 @@ impl Companion {
 
     // ---------------------------------------------------------------- sending
 
-    fn send_flood_with_key(&mut self, ctx: &mut MeshCtx, key: TransportKey, pkt: Box<Packet>, delay_ms: u32) {
+    fn send_flood_with_key(&mut self, ctx: &mut MeshCtx, key: TransportKey, pkt: Box<Packet>, delay_ms: u32) -> bool {
         let hash_size = self.prefs.path_hash_mode as usize + 1;
         if key.is_null() {
-            ctx.send_flood(pkt, delay_ms, hash_size);
+            ctx.send_flood(pkt, delay_ms, hash_size)
         } else {
             let codes = [key.transport_code(&pkt), 0];
-            ctx.send_flood_scoped(pkt, codes, delay_ms, hash_size);
+            ctx.send_flood_scoped(pkt, codes, delay_ms, hash_size)
         }
     }
 
     /// `sendFloodScoped`: the app's scope override, else the default scope.
-    fn send_flood_scoped(&mut self, ctx: &mut MeshCtx, pkt: Box<Packet>, delay_ms: u32) {
+    fn send_flood_scoped(&mut self, ctx: &mut MeshCtx, pkt: Box<Packet>, delay_ms: u32) -> bool {
         if self.send_unscoped {
-            ctx.send_flood(pkt, delay_ms, self.prefs.path_hash_mode as usize + 1);
+            ctx.send_flood(pkt, delay_ms, self.prefs.path_hash_mode as usize + 1)
         } else {
             let key = if self.send_scope.is_null() { TransportKey(self.prefs.default_scope_key) } else { self.send_scope };
-            self.send_flood_with_key(ctx, key, pkt, delay_ms);
+            self.send_flood_with_key(ctx, key, pkt, delay_ms)
         }
     }
 
-    /// Direct along the known path, else flood.
-    fn send_to_contact(&mut self, ctx: &mut MeshCtx, idx: usize, pkt: Box<Packet>, delay_ms: u32) -> Sent {
+    /// Direct along the known path, else flood. `None` when the payload was rejected by the
+    /// outbound queue (a round-trip PATH may already have been admitted).
+    fn send_to_contact(&mut self, ctx: &mut MeshCtx, idx: usize, pkt: Box<Packet>, delay_ms: u32) -> Option<Sent> {
         let c = &self.contacts[idx];
         if c.has_out_path() {
             let (len, path) = (c.out_path_len, c.out_path);
             let mut delay_ms = delay_ms;
             // a login is the exception: a server takes paths only from clients it knows
             if self.prefs.round_trip_path && c.rt_pending && pkt.payload_type() != PAYLOAD_TYPE_ANON_REQ {
-                self.send_return_path(ctx, idx);
-                delay_ms += RT_PATH_GAP_MILLIS;
+                if self.send_return_path(ctx, idx) {
+                    delay_ms += RT_PATH_GAP_MILLIS;
+                }
             }
-            ctx.send_direct(pkt, len, &path, delay_ms);
-            Sent::Direct
+            ctx.send_direct(pkt, len, &path, delay_ms).then_some(Sent::Direct)
         } else {
-            self.send_flood_scoped(ctx, pkt, delay_ms);
-            Sent::Flood
+            self.send_flood_scoped(ctx, pkt, delay_ms).then_some(Sent::Flood)
         }
     }
 
@@ -1181,16 +1181,18 @@ impl Companion {
                 as u32
     }
 
-    /// Send to a contact and estimate the reply timeout (`sendMessage` and friends).
-    fn send_with_timeout(&mut self, ctx: &mut MeshCtx, idx: usize, pkt: Box<Packet>) -> (Sent, u32) {
+    /// Send to a contact and estimate the reply timeout (`sendMessage` and friends). `None` when
+    /// the outbound queue rejected the packet, so the caller can report an error and record no
+    /// expected ACK.
+    fn send_with_timeout(&mut self, ctx: &mut MeshCtx, idx: usize, pkt: Box<Packet>) -> Option<(Sent, u32)> {
         let t = ctx.radio.est_airtime_ms(pkt.raw_length());
         let path_len = self.contacts[idx].out_path_len;
-        let sent = self.send_to_contact(ctx, idx, pkt, 0);
+        let sent = self.send_to_contact(ctx, idx, pkt, 0)?;
         let est = match sent {
             Sent::Flood => Self::calc_flood_timeout(t),
             Sent::Direct => Self::calc_direct_timeout(t, path_len),
         };
-        (sent, est)
+        Some((sent, est))
     }
 
     fn send_ack_to(&mut self, ctx: &mut MeshCtx, idx: usize, ack: &[u8]) {
@@ -1297,15 +1299,19 @@ impl Companion {
     /// Round-trip manual path: the app's path to the contact, reversed, sent to the contact as a
     /// PATH packet along that path, so the contact replies direct (upstream nodes store the path
     /// of any PATH packet from a known peer, as with `handleReturnPathRetry` below).
-    fn send_return_path(&mut self, ctx: &mut MeshCtx, idx: usize) {
+    fn send_return_path(&mut self, ctx: &mut MeshCtx, idx: usize) -> bool {
         let secret = self.secret_of(ctx, idx);
-        let c = &mut self.contacts[idx];
-        c.rt_pending = false;
+        let c = &self.contacts[idx];
         let (back_len, back) = reverse_path(c.out_path_len, &c.out_path);
         let (dest, out_len, out_path) = (c.id.hash(), c.out_path_len, c.out_path);
-        if let Some(p) = ctx.create_path_return(dest, &secret, back_len, &back, 0, &[]) {
-            ctx.send_direct(p, out_len, &out_path, 0);
+        let Some(p) = ctx.create_path_return(dest, &secret, back_len, &back, 0, &[]) else {
+            return false;
+        };
+        let admitted = ctx.send_direct(p, out_len, &out_path, 0);
+        if admitted {
+            self.contacts[idx].rt_pending = false; // the path is on its way
         }
+        admitted
     }
 
     /// `handleReturnPathRetry`: the peer still floods although we have a direct path, so resend
@@ -1332,10 +1338,7 @@ impl Companion {
     /// Zero-hop self advert (the UI's "advert" button).
     pub fn advert(&mut self, ctx: &mut MeshCtx) -> bool {
         match self.self_advert(ctx) {
-            Some(pkt) => {
-                ctx.send_zero_hop(pkt, 0);
-                true
-            }
+            Some(pkt) => ctx.send_zero_hop(pkt, 0),
             None => false,
         }
     }
@@ -1857,7 +1860,7 @@ impl MeshApp for Companion {
                         temp.extend_from_slice(&reply.as_bytes()[..n]);
                         let id = self.contacts[idx].id;
                         if let Some(p) = ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, secret, &temp) {
-                            self.send_to_contact(ctx, idx, p, CLI_REPLY_DELAY_MILLIS);
+                            let _ = self.send_to_contact(ctx, idx, p, CLI_REPLY_DELAY_MILLIS);
                         }
                     }
                 }
@@ -1892,7 +1895,7 @@ impl MeshApp for Companion {
                 } else {
                     let id = self.contacts[idx].id;
                     if let Some(p) = ctx.create_datagram(PAYLOAD_TYPE_RESPONSE, &id, secret, &reply) {
-                        self.send_to_contact(ctx, idx, p, SERVER_RESPONSE_DELAY);
+                        let _ = self.send_to_contact(ctx, idx, p, SERVER_RESPONSE_DELAY);
                     }
                 }
             }

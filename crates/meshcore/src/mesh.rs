@@ -388,14 +388,31 @@ impl MeshCtx {
 
     // ---------------------------------------------------------------- sending
 
-    /// Queue a fully-built packet for transmission (`Dispatcher::sendPacket`).
-    pub fn send_packet(&mut self, pkt: Box<Packet>, priority: u8, delay_ms: u32) {
+    /// Queue a fully-built packet for transmission (`Dispatcher::sendPacket`). Returns whether the
+    /// packet was admitted; a full queue drops it and sets [`ERR_EVENT_FULL`].
+    pub fn send_packet(&mut self, pkt: Box<Packet>, priority: u8, delay_ms: u32) -> bool {
         if !Packet::is_valid_path_len(pkt.path_len) || pkt.payload_len > MAX_PACKET_PAYLOAD {
-            return;
+            return false;
         }
-        if self.outbound.add(pkt, priority, self.now + delay_ms as u64).is_err() {
-            self.stats.err_flags |= ERR_EVENT_FULL;
+        match self.outbound.add(pkt, priority, self.now + delay_ms as u64) {
+            Ok(()) => true,
+            Err(_) => {
+                self.stats.err_flags |= ERR_EVENT_FULL;
+                false
+            }
         }
+    }
+
+    /// Queue a packet and mark it seen only once it is actually in the outbound queue: a rejected
+    /// packet must not poison the duplicate table.
+    fn send_packet_marked(&mut self, pkt: Box<Packet>, priority: u8, delay_ms: u32) -> bool {
+        let admitted = self.send_packet(pkt, priority, delay_ms);
+        if admitted
+            && let Some(pkt) = self.outbound.iter().last()
+        {
+            self.tables.mark_seen(pkt);
+        }
+        admitted
     }
 
     fn flood_priority(pkt: &Packet) -> u8 {
@@ -406,27 +423,27 @@ impl MeshCtx {
         }
     }
 
-    pub fn send_flood(&mut self, mut pkt: Box<Packet>, delay_ms: u32, path_hash_size: usize) {
+    pub fn send_flood(&mut self, mut pkt: Box<Packet>, delay_ms: u32, path_hash_size: usize) -> bool {
         if pkt.payload_type() == PAYLOAD_TYPE_TRACE || !(1..=3).contains(&path_hash_size) {
-            return;
+            return false;
         }
         pkt.set_route_type(ROUTE_TYPE_FLOOD);
         pkt.set_path_hash_size_and_count(path_hash_size, 0);
-        self.tables.mark_seen(&pkt);
         let pri = Self::flood_priority(&pkt);
-        self.send_packet(pkt, pri, delay_ms);
+        self.send_packet_marked(pkt, pri, delay_ms)
     }
 
-    pub fn send_flood_scoped(&mut self, mut pkt: Box<Packet>, codes: [u16; 2], delay_ms: u32, path_hash_size: usize) {
+    pub fn send_flood_scoped(
+        &mut self, mut pkt: Box<Packet>, codes: [u16; 2], delay_ms: u32, path_hash_size: usize,
+    ) -> bool {
         if pkt.payload_type() == PAYLOAD_TYPE_TRACE || !(1..=3).contains(&path_hash_size) {
-            return;
+            return false;
         }
         pkt.set_route_type(ROUTE_TYPE_TRANSPORT_FLOOD);
         pkt.transport_codes = codes;
         pkt.set_path_hash_size_and_count(path_hash_size, 0);
-        self.tables.mark_seen(&pkt);
         let pri = Self::flood_priority(&pkt);
-        self.send_packet(pkt, pri, delay_ms);
+        self.send_packet_marked(pkt, pri, delay_ms)
     }
 
     /// TRACE carries hashes after its nine-byte header and accumulates one SNR byte per hop.
@@ -438,7 +455,7 @@ impl MeshCtx {
             && path_bytes / hash_size <= usize::from(PATH_HASH_COUNT_MASK)
     }
 
-    pub fn send_direct(&mut self, mut pkt: Box<Packet>, path_len: u8, path: &[u8], delay_ms: u32) {
+    pub fn send_direct(&mut self, mut pkt: Box<Packet>, path_len: u8, path: &[u8], delay_ms: u32) -> bool {
         pkt.set_route_type(ROUTE_TYPE_DIRECT);
         
         let pri = if pkt.payload_type() == PAYLOAD_TYPE_TRACE {
@@ -448,7 +465,7 @@ impl MeshCtx {
                 || !(9..=MAX_PACKET_PAYLOAD).contains(&pkt.payload_len)
                 || !Self::valid_trace_path(pkt.payload_len - 9 + n, pkt.payload[8])
             {
-                return;
+                return false;
             }
             let start = pkt.payload_len;
             pkt.payload[start..start + n].copy_from_slice(&path[..n]);
@@ -459,23 +476,20 @@ impl MeshCtx {
             pkt.set_path(path_len, path);
             if pkt.payload_type() == PAYLOAD_TYPE_PATH { 1 } else { 0 }
         };
-        self.tables.mark_seen(&pkt);
-        self.send_packet(pkt, pri, delay_ms);
+        self.send_packet_marked(pkt, pri, delay_ms)
     }
 
-    pub fn send_zero_hop(&mut self, mut pkt: Box<Packet>, delay_ms: u32) {
+    pub fn send_zero_hop(&mut self, mut pkt: Box<Packet>, delay_ms: u32) -> bool {
         pkt.set_route_type(ROUTE_TYPE_DIRECT);
         pkt.path_len = 0;
-        self.tables.mark_seen(&pkt);
-        self.send_packet(pkt, 0, delay_ms);
+        self.send_packet_marked(pkt, 0, delay_ms)
     }
 
-    pub fn send_zero_hop_scoped(&mut self, mut pkt: Box<Packet>, codes: [u16; 2], delay_ms: u32) {
+    pub fn send_zero_hop_scoped(&mut self, mut pkt: Box<Packet>, codes: [u16; 2], delay_ms: u32) -> bool {
         pkt.set_route_type(ROUTE_TYPE_TRANSPORT_DIRECT);
         pkt.transport_codes = codes;
         pkt.path_len = 0;
-        self.tables.mark_seen(&pkt);
-        self.send_packet(pkt, 0, delay_ms);
+        self.send_packet_marked(pkt, 0, delay_ms)
     }
 
     // --------------------------------------------------------------- builders
@@ -1192,6 +1206,93 @@ mod tests {
         fn allow_packet_forward(&mut self, _: &MeshCtx, _: &Packet) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn rejected_send_is_not_marked_seen_but_admitted_send_is() {
+        let new_mesh = || {
+            let id = LocalIdentity::from_seed(&[1; 32]);
+            let ctx = MeshCtx::new(id, [1; 16], RadioParams::default(), 0);
+            let mut m = Mesh::new(ctx, Forwarder);
+            m.begin(0);
+            m
+        };
+        let fill = |m: &mut Mesh<Forwarder>| {
+            for i in 0..OUTBOUND_CAPACITY {
+                let mut p = Packet::with_type(PAYLOAD_TYPE_ACK);
+                assert!(p.set_payload(&[i as u8]));
+                assert!(m.ctx.send_packet(Box::new(p), 0, 0));
+            }
+            assert_eq!(m.ctx.outbound_len(), OUTBOUND_CAPACITY);
+        };
+        // Duplicate detection keys on payload type + payload, so distinct bodies identify each send.
+        let grp = |payload: &[u8]| {
+            let mut p = Packet::with_type(PAYLOAD_TYPE_GRP_TXT);
+            assert!(p.set_payload(payload));
+            p
+        };
+
+        // Every sending entry point rejects on a full queue, reports ERR_EVENT_FULL, and leaves the
+        // seen table untouched: a dropped packet must not poison duplicate detection.
+        let mut full = new_mesh();
+        fill(&mut full);
+
+        full.ctx.stats.err_flags = 0;
+        assert!(!full.ctx.send_flood(Box::new(grp(b"reject-flood")), 0, 1));
+        assert_ne!(full.ctx.stats.err_flags & ERR_EVENT_FULL, 0, "flood reports ERR_EVENT_FULL");
+        assert!(!full.ctx.tables.was_seen(&grp(b"reject-flood")), "rejected flood packet must not be seen");
+
+        full.ctx.stats.err_flags = 0;
+        assert!(!full.ctx.send_flood_scoped(Box::new(grp(b"reject-scoped")), [7, 8], 0, 1));
+        assert_ne!(full.ctx.stats.err_flags & ERR_EVENT_FULL, 0, "scoped flood reports ERR_EVENT_FULL");
+        assert!(!full.ctx.tables.was_seen(&grp(b"reject-scoped")), "rejected scoped packet must not be seen");
+
+        full.ctx.stats.err_flags = 0;
+        assert!(!full.ctx.send_direct(Box::new(grp(b"reject-direct")), 0, &[], 0));
+        assert_ne!(full.ctx.stats.err_flags & ERR_EVENT_FULL, 0, "direct reports ERR_EVENT_FULL");
+        assert!(!full.ctx.tables.was_seen(&grp(b"reject-direct")), "rejected direct packet must not be seen");
+
+        full.ctx.stats.err_flags = 0;
+        assert!(!full.ctx.send_zero_hop(Box::new(grp(b"reject-zero-hop")), 0));
+        assert_ne!(full.ctx.stats.err_flags & ERR_EVENT_FULL, 0, "zero hop reports ERR_EVENT_FULL");
+        assert!(!full.ctx.tables.was_seen(&grp(b"reject-zero-hop")), "rejected zero-hop packet must not be seen");
+
+        full.ctx.stats.err_flags = 0;
+        assert!(!full.ctx.send_zero_hop_scoped(Box::new(grp(b"reject-zero-hop-scoped")), [7, 8], 0));
+        assert_ne!(full.ctx.stats.err_flags & ERR_EVENT_FULL, 0, "scoped zero hop reports ERR_EVENT_FULL");
+        assert!(!full.ctx.tables.was_seen(&grp(b"reject-zero-hop-scoped")), "rejected scoped zero-hop must not be seen");
+        assert_eq!(full.ctx.outbound_len(), OUTBOUND_CAPACITY, "rejections never evict");
+
+        // The same entry points admit on an empty queue and mark exactly the queued packet as seen.
+        let mut empty = new_mesh();
+        assert!(empty.ctx.send_flood(Box::new(grp(b"admit-flood")), 0, 1));
+        assert_eq!(empty.ctx.outbound_len(), 1);
+        let queued = empty.ctx.outbound().last().cloned().expect("flood queued");
+        assert!(empty.ctx.tables.was_seen(&queued), "admitted flood packet is marked seen");
+
+        let mut empty = new_mesh();
+        assert!(empty.ctx.send_flood_scoped(Box::new(grp(b"admit-scoped")), [7, 8], 0, 1));
+        assert_eq!(empty.ctx.outbound_len(), 1);
+        let queued = empty.ctx.outbound().last().cloned().expect("scoped flood queued");
+        assert!(empty.ctx.tables.was_seen(&queued), "admitted scoped packet is marked seen");
+
+        let mut empty = new_mesh();
+        assert!(empty.ctx.send_direct(Box::new(grp(b"admit-direct")), 0, &[], 0));
+        assert_eq!(empty.ctx.outbound_len(), 1);
+        let queued = empty.ctx.outbound().last().cloned().expect("direct queued");
+        assert!(empty.ctx.tables.was_seen(&queued), "admitted direct packet is marked seen");
+
+        let mut empty = new_mesh();
+        assert!(empty.ctx.send_zero_hop(Box::new(grp(b"admit-zero-hop")), 0));
+        assert_eq!(empty.ctx.outbound_len(), 1);
+        let queued = empty.ctx.outbound().last().cloned().expect("zero hop queued");
+        assert!(empty.ctx.tables.was_seen(&queued), "admitted zero-hop packet is marked seen");
+
+        let mut empty = new_mesh();
+        assert!(empty.ctx.send_zero_hop_scoped(Box::new(grp(b"admit-zero-hop-scoped")), [7, 8], 0));
+        assert_eq!(empty.ctx.outbound_len(), 1);
+        let queued = empty.ctx.outbound().last().cloned().expect("scoped zero hop queued");
+        assert!(empty.ctx.tables.was_seen(&queued), "admitted scoped zero-hop packet is marked seen");
     }
 
     #[test]

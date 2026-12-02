@@ -308,7 +308,9 @@ impl Repeater {
             }
         } else if let Some(resp) = ctx.create_datagram(PAYLOAD_TYPE_RESPONSE, sender, &secret, &reply) {
             match out {
-                Some((len, path)) => ctx.send_direct(resp, len, &path, SERVER_RESPONSE_DELAY),
+                Some((len, path)) => {
+                    ctx.send_direct(resp, len, &path, SERVER_RESPONSE_DELAY);
+                }
                 None => self.send_flood_reply(ctx, resp, SERVER_RESPONSE_DELAY, phs),
             }
         }
@@ -393,7 +395,9 @@ impl Repeater {
                 temp.extend_from_slice(&reply.as_bytes()[..reply.len().min(max_text)]);
                 if let Some(msg) = ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, secret, &temp) {
                     match out {
-                        Some((len, path)) => ctx.send_direct(msg, len, &path, delay + SERVER_RESPONSE_DELAY),
+                        Some((len, path)) => {
+                            ctx.send_direct(msg, len, &path, delay + SERVER_RESPONSE_DELAY);
+                        }
                         None => self.send_flood_reply(ctx, msg, delay + SERVER_RESPONSE_DELAY, phs),
                     }
                 }
@@ -445,7 +449,9 @@ impl Repeater {
                 }
             } else if let Some(resp) = ctx.create_datagram(PAYLOAD_TYPE_RESPONSE, &id, secret, &reply) {
                 match out {
-                    Some((len, path)) => ctx.send_direct(resp, len, &path, SERVER_RESPONSE_DELAY),
+                    Some((len, path)) => {
+                        ctx.send_direct(resp, len, &path, SERVER_RESPONSE_DELAY);
+                    }
                     None => self.send_flood_reply(ctx, resp, SERVER_RESPONSE_DELAY, phs),
                 }
             }
