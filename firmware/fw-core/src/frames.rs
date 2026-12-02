@@ -58,16 +58,25 @@ impl FrameParser {
             2 => {
                 self.len |= (c as usize) << 8;
                 self.buf.clear();
-                self.state = if self.len > 0 { 3 } else { 0 };
+                self.state = match self.len {
+                    0 => 0,
+                    1..=MAX_FRAME_SIZE => 3,
+                    _ => 4, // discard the whole oversized frame, not just its tail
+                };
             }
-            _ => {
-                if self.buf.len() < MAX_FRAME_SIZE {
-                    self.buf.push(c); // the rest of an oversized frame is dropped
-                }
+            3 => {
+                self.buf.push(c);
                 self.len -= 1;
                 if self.len == 0 {
                     self.state = 0;
                     return Some(core::mem::take(&mut self.buf));
+                }
+            }
+            _ => {
+                // Consume its declared body so embedded '<' bytes cannot start a command.
+                self.len -= 1;
+                if self.len == 0 {
+                    self.state = 0;
                 }
             }
         }
@@ -82,6 +91,61 @@ pub fn encode(frame: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(frame.len() as u16).to_le_bytes());
     out.extend_from_slice(frame);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meshcore::companion::{Board, CMD_SET_ADVERT_NAME, Companion, CompanionPrefs};
+    use meshcore::identity::LocalIdentity;
+    use meshcore::mesh::MeshCtx;
+    use meshcore::radio::RadioParams;
+
+    fn incoming(frame: &[u8]) -> Vec<u8> {
+        let mut bytes = alloc::vec![b'<'];
+        bytes.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(frame);
+        bytes
+    }
+
+    #[test]
+    fn oversized_frames_never_execute_a_truncated_command() {
+        let mut parser = FrameParser::default();
+        let mut companion = Companion::new(
+            CompanionPrefs { node_name: "original".into(), ..Default::default() },
+            Board::default(),
+        );
+        let mut ctx = MeshCtx::new(LocalIdentity::from_seed(&[1; 32]), [1; 16], RadioParams::default(), 0);
+        let mut oversized = alloc::vec![CMD_SET_ADVERT_NAME];
+        oversized.extend_from_slice(b"truncated command");
+        oversized.resize(MAX_FRAME_SIZE + 1, 0);
+        for byte in incoming(&oversized) {
+            if let Some(frame) = parser.push(byte) {
+                companion.handle_frame(&mut ctx, &frame);
+            }
+        }
+        assert_eq!(companion.prefs.node_name, "original");
+        assert!(!companion.take_effects().save_prefs);
+
+        for byte in incoming(&[CMD_SET_ADVERT_NAME, b'o', b'k']) {
+            if let Some(frame) = parser.push(byte) {
+                companion.handle_frame(&mut ctx, &frame);
+            }
+        }
+        assert_eq!(companion.prefs.node_name, "ok");
+    }
+
+    #[test]
+    fn oversized_frame_body_is_not_reinterpreted_as_another_frame() {
+        let mut parser = FrameParser::default();
+        let valid = alloc::vec![b'<'; MAX_FRAME_SIZE];
+        let mut oversized = alloc::vec![0; MAX_FRAME_SIZE + 1];
+        oversized.extend_from_slice(&incoming(&[CMD_SET_ADVERT_NAME, b'x']));
+        let stream = incoming(&oversized).into_iter().chain(incoming(&valid));
+        let frames: Vec<_> = stream.filter_map(|byte| parser.push(byte)).collect();
+        assert_eq!(frames, alloc::vec![valid]);
+        assert!(!parser.partial());
+    }
 }
 
 #[cfg(feature = "net")]
