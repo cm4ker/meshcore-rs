@@ -1409,16 +1409,25 @@ impl Companion {
 
     // ----------------------------------------------------------- app delivery
 
+    fn is_channel_frame(f: &Vec<u8>) -> bool {
+        matches!(f[0], RESP_CODE_CHANNEL_MSG_RECV | RESP_CODE_CHANNEL_MSG_RECV_V3 | RESP_CODE_CHANNEL_DATA_RECV)
+    }
+
+    /// Drop the oldest channel message, if there is one. Direct text is never evicted.
+    fn evict_oldest_channel(&mut self) -> bool {
+        let Some(pos) = self.offline_queue.iter().position(Self::is_channel_frame) else {
+            return false;
+        };
+        self.offline_queue.remove(pos);
+        true
+    }
+
     fn add_to_offline_queue(&mut self, frame: &[u8]) {
         if self.offline_queue.len() >= OFFLINE_QUEUE_SIZE {
             // make room by dropping the oldest channel message; keep direct messages
-            let is_channel = |f: &Vec<u8>| {
-                matches!(f[0], RESP_CODE_CHANNEL_MSG_RECV | RESP_CODE_CHANNEL_MSG_RECV_V3 | RESP_CODE_CHANNEL_DATA_RECV)
-            };
-            let Some(pos) = self.offline_queue.iter().position(is_channel) else {
+            if !self.evict_oldest_channel() {
                 return;
-            };
-            self.offline_queue.remove(pos);
+            }
         }
         self.offline_queue.push_back(frame.to_vec());
         self.write_frame(&[PUSH_CODE_MSG_WAITING]);
@@ -1475,7 +1484,14 @@ impl Companion {
                 }
             }
             if count >= PEER_DATA_QUEUE_SIZE || n >= OFFLINE_QUEUE_SIZE {
-                if self.pop_offline(true).is_none() {
+                let evicted = if count >= PEER_DATA_QUEUE_SIZE {
+                    // the separate peer-data bound keeps evicting the oldest peer
+                    self.pop_offline(true).is_some()
+                } else {
+                    // a full shared queue makes room from channel messages first, never direct text
+                    self.evict_oldest_channel() || self.pop_offline(true).is_some()
+                };
+                if !evicted {
                     return;
                 }
             }
