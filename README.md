@@ -784,10 +784,15 @@ meshcore-cli -s COM4 cli "fw"
 set wifi.ssid <сеть>
 set wifi.pwd <пароль>
 set wifi.enabled off         # выключить Wi-Fi, не забывая сеть; on — включить обратно
-set mqtt.iata OMS            # код региона в топиках; UNSET — не публиковать
-set mqtt.ommesh on           # meshcoretel включён по умолчанию; ещё letsmesh-eu, letsmesh-us; не больше 3
+set mqtt.iata OMS            # код региона в топиках; UNSET — отключить публикацию на все брокеры
+set mqtt.meshcoretel off     # включить/выключить брокер meshcoretel (включён по умолчанию)
+set mqtt.ommesh on           # включить/выключить брокер nw.ommesh.ru (off — выключить)
+set mqtt.packets on          # публиковать принятые пакеты в .../packets
 set mqtt.tx on               # публиковать и свои передачи
-get mqtt.status              # wifi:up ntp:up iata:OMS meshcoretel:up ... ommesh:up ...
+set mqtt.raw on              # дублировать сырые байты пакетов в .../raw
+set mqtt.status off          # периодическая отправка .../status раз в 5 мин (не выключает MQTT)
+get mqtt.statuscfg           # текущее значение mqtt.status (on/off)
+get mqtt.status              # wifi:up ntp:up iata:OMS meshcoretel:up ommesh:up status:on tx:off
 ```
 
 Настройки сети применяются перезагрузкой. При подключённом Wi-Fi `fw wifi` поднимает страницу

@@ -3291,7 +3291,11 @@ impl Repeater {
     fn handle_set_network(&mut self, cfg: &str) -> Option<String> {
         const RESTART: &str = "OK - rebooting to apply";
         let (key, value) = cfg.split_once(' ').unwrap_or((cfg, ""));
-        let on = value.starts_with("on");
+        let parse_on_off = || match value.trim() {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            _ => Err("Err - on or off"),
+        };
         let p = &mut self.prefs;
         let reply = match key {
             "wifi.ssid" => {
@@ -3303,10 +3307,9 @@ impl Repeater {
                 RESTART.into()
             }
             "wifi.enabled" => {
-                p.wifi_enabled = match value.trim() {
-                    "on" => true,
-                    "off" => false,
-                    _ => return Some("Err - on or off".into()),
+                p.wifi_enabled = match parse_on_off() {
+                    Ok(v) => v,
+                    Err(e) => return Some(e.into()),
                 };
                 RESTART.into()
             }
@@ -3315,22 +3318,34 @@ impl Repeater {
                 format!("OK - iata {}, rebooting to apply", p.mqtt_iata)
             }
             "mqtt.status" => {
-                p.mqtt_status = on;
+                p.mqtt_status = match parse_on_off() {
+                    Ok(v) => v,
+                    Err(e) => return Some(e.into()),
+                };
                 self.save_prefs();
                 return Some("OK".into());
             }
             "mqtt.packets" => {
-                p.mqtt_packets = on;
+                p.mqtt_packets = match parse_on_off() {
+                    Ok(v) => v,
+                    Err(e) => return Some(e.into()),
+                };
                 self.save_prefs();
                 return Some("OK".into());
             }
             "mqtt.tx" => {
-                p.mqtt_tx = on;
+                p.mqtt_tx = match parse_on_off() {
+                    Ok(v) => v,
+                    Err(e) => return Some(e.into()),
+                };
                 self.save_prefs();
                 return Some("OK".into());
             }
             "mqtt.raw" => {
-                p.mqtt_raw = on;
+                p.mqtt_raw = match parse_on_off() {
+                    Ok(v) => v,
+                    Err(e) => return Some(e.into()),
+                };
                 self.save_prefs();
                 return Some("OK".into());
             }
@@ -3341,15 +3356,19 @@ impl Repeater {
                     return Some("Err - owner must be 64 hex chars".into());
                 }
                 p.mqtt_owner = v.to_ascii_uppercase();
-                "OK".into()
+                RESTART.into()
             }
             "mqtt.email" => {
                 p.mqtt_email = truncate_str(value.trim(), 96);
-                "OK".into()
+                RESTART.into()
             }
             k => {
                 let name = k.strip_prefix("mqtt.")?.replace('.', "-");
                 let bit = MQTT_BROKERS.iter().find(|(n, _)| *n == name)?.1;
+                let on = match parse_on_off() {
+                    Ok(v) => v,
+                    Err(e) => return Some(e.into()),
+                };
                 if on && p.mqtt_brokers & bit == 0 && p.mqtt_brokers.count_ones() >= 3 {
                     return Some("Err - max 3 mqtt brokers".into());
                 }
