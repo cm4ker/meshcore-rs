@@ -21,6 +21,8 @@ mod lend;
 #[cfg(test)]
 mod blob_read_tests;
 #[cfg(test)]
+mod log_read_tests;
+#[cfg(test)]
 mod rescue_write_tests;
 #[cfg(test)]
 mod rescue_handover_tests;
@@ -398,16 +400,14 @@ impl<F: NorFlash> Store<F> {
     }
 
     /// Scan the ring log: candidate records `(seq, addr, len, crc)`.
-    fn log_scan(&mut self) -> Vec<(u32, u32, u32, u32)> {
+    fn log_scan(&mut self) -> Result<Vec<(u32, u32, u32, u32)>, ()> {
         let mut found = Vec::new();
         let Some((start, end)) = self.log_range() else {
-            return found;
+            return Ok(found);
         };
         let mut addr = start;
         while addr + HEADER as u32 <= end {
-            let Some(hdr) = self.read_words::<HEADER>(addr) else {
-                break;
-            };
+            let hdr = self.read_words::<HEADER>(addr).ok_or(())?;
             let word = |i: usize| u32::from_le_bytes(hdr[i * 4..i * 4 + 4].try_into().unwrap());
             let rec_end = addr as u64 + (HEADER as u64 + word(2) as u64).next_multiple_of(4);
             if word(0) == LOG_MAGIC && rec_end <= end as u64 {
@@ -417,7 +417,7 @@ impl<F: NorFlash> Store<F> {
                 addr = (addr / SECTOR + 1) * SECTOR; // nothing here: try the next sector
             }
         }
-        found
+        Ok(found)
     }
 
     /// The newest complete snapshot in the ring log.
@@ -425,14 +425,15 @@ impl<F: NorFlash> Store<F> {
         if self.lent() {
             return self.lent_load(lend::TAG_CONTACTS, 0).map(|d| lend::unpack(&d));
         }
-        let (addr, len) = self.unlent_log_latest_span()?;
+        let (addr, len) = self.unlent_log_latest_span().ok()??;
         self.read_chunked(addr, len as usize)
     }
 
     /// Locate the newest intact snapshot in the unlent ring log as `(data_addr, len)` without
-    /// loading the snapshot into RAM. Also initializes `log_head` if unset.
-    pub(super) fn unlent_log_latest_span(&mut self) -> Option<(u32, u32)> {
-        let mut found = self.log_scan();
+    /// loading the snapshot into RAM. Initializes `log_head` if unset, only after the scan and
+    /// CRC reads succeed. A read error must not be mistaken for an empty or corrupt log.
+    pub(super) fn unlent_log_latest_span(&mut self) -> Result<Option<(u32, u32)>, ()> {
+        let mut found = self.log_scan()?;
         // the newest first, those of one number as found; by insertion, for the few records there
         // are: core's sort is 3 KB of code on a board whose core is not built for size
         for i in 1..found.len() {
@@ -442,16 +443,22 @@ impl<F: NorFlash> Store<F> {
                 j -= 1;
             }
         }
-        if let (Some(&(seq, addr, len, _)), None) = (found.first(), self.log_head) {
-            // appends continue after the newest record, even an interrupted one
-            self.log_head = Some((addr + (HEADER as u32 + len).next_multiple_of(4), seq.wrapping_add(1)));
-        }
+        // Appends continue after the newest record, even an interrupted one, but do not cache
+        // this head until the newest intact snapshot has been located without read errors.
+        let head = found.first().map(|&(seq, addr, len, _)| {
+            (addr + (HEADER as u32 + len).next_multiple_of(4), seq.wrapping_add(1))
+        });
+        let mut latest = None;
         for (_, addr, len, crc) in found {
-            if self.flash_crc32(addr + HEADER as u32, len) == Some(crc) {
-                return Some((addr + HEADER as u32, len));
+            if self.flash_crc32(addr + HEADER as u32, len).ok_or(())? == crc {
+                latest = Some((addr + HEADER as u32, len));
+                break;
             }
         }
-        None
+        if self.log_head.is_none() {
+            self.log_head = head;
+        }
+        Ok(latest)
     }
 
     /// Append a snapshot to the ring log, wrapping around (and erasing ahead) as needed.
@@ -470,8 +477,8 @@ impl<F: NorFlash> Store<F> {
         let Some((start, end)) = self.log_range() else {
             return false;
         };
-        if self.log_head.is_none() {
-            let _ = self.unlent_log_latest_span();
+        if self.log_head.is_none() && self.unlent_log_latest_span().is_err() {
+            return false;
         }
         let (mut addr, seq) = self.log_head.unwrap_or((start, 1));
         let total = (HEADER as u32 + len).next_multiple_of(4);
