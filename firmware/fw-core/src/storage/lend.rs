@@ -316,7 +316,7 @@ impl<F: NorFlash> Store<F> {
             recs.push((TAG_ADVERT, 0, [&key[..], &data].concat()));
         }
         let contacts = match self.unlent_log_latest_span() {
-            Some((addr, len)) => {
+            Ok(Some((addr, len))) => {
                 let Some((packed_len, packed_crc)) = self.measure_packed_log(addr, len) else {
                     warn!("companion data: could not read contacts for OTA");
                     return false;
@@ -327,7 +327,11 @@ impl<F: NorFlash> Store<F> {
                 }
                 Some((addr, len, packed_len, packed_crc))
             }
-            None => None,
+            Ok(None) => None,
+            Err(()) => {
+                warn!("companion data: could not read contacts for OTA");
+                return false;
+            }
         };
         self.write_rescue_stream(&recs, contacts)
     }
