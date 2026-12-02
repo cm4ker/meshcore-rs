@@ -429,12 +429,27 @@ impl MeshCtx {
         self.send_packet(pkt, pri, delay_ms);
     }
 
+    /// TRACE carries hashes after its nine-byte header and accumulates one SNR byte per hop.
+    /// The SNR count must fit the wire path field without entering its hash-size bits.
+    pub(crate) fn valid_trace_path(path_bytes: usize, flags: u8) -> bool {
+        let hash_size = 1usize << (flags & 0x03);
+        path_bytes <= MAX_PACKET_PAYLOAD - 9
+            && path_bytes.is_multiple_of(hash_size)
+            && path_bytes / hash_size <= usize::from(PATH_HASH_COUNT_MASK)
+    }
+
     pub fn send_direct(&mut self, mut pkt: Box<Packet>, path_len: u8, path: &[u8], delay_ms: u32) {
         pkt.set_route_type(ROUTE_TYPE_DIRECT);
         
         let pri = if pkt.payload_type() == PAYLOAD_TYPE_TRACE {
             // TRACE: path goes at the end of the payload, `path` collects SNRs
-            let n = (path_len as usize).min(path.len()).min(MAX_PACKET_PAYLOAD - pkt.payload_len);
+            let n = path_len as usize;
+            if n > path.len()
+                || !(9..=MAX_PACKET_PAYLOAD).contains(&pkt.payload_len)
+                || !Self::valid_trace_path(pkt.payload_len - 9 + n, pkt.payload[8])
+            {
+                return;
+            }
             let start = pkt.payload_len;
             pkt.payload[start..start + n].copy_from_slice(&path[..n]);
             pkt.payload_len += n;
@@ -791,7 +806,11 @@ impl<A: MeshApp> Mesh<A> {
                     let start = 9 + offset;
                     let matches = start + hash_len <= pkt.payload_len
                         && ctx.self_id.id.is_hash_match(&pkt.payload[start..start + hash_len]);
-                    if matches && app.allow_packet_forward(ctx, pkt) && !Self::was_seen(ctx, app, pkt) {
+                    if matches
+                        && pkt.path_len < PATH_HASH_COUNT_MASK
+                        && app.allow_packet_forward(ctx, pkt)
+                        && !Self::was_seen(ctx, app, pkt)
+                    {
                         Self::mark_seen(ctx, app, pkt);
                         pkt.path[pkt.path_len as usize] = pkt.snr as u8; // append SNR, not hash
                         pkt.path_len += 1;
