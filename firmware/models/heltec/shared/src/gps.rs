@@ -54,7 +54,7 @@ pub async fn task(mut g: Gps) {
                     Ok(n) => {
                         for &b in &buf[..n] {
                             if let Some(fix) = nmea.push(b) {
-                                gps::publish(fix);
+                                gps::publish(fix, nmea.last_rmc());
                             }
                         }
                     }
