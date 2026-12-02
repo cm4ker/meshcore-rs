@@ -8,7 +8,7 @@
 //! measured at VIN-.
 //!
 //! The INA226 sits at 0x44, where the INA219's driver would talk to the same register numbers but
-//! a different chip, so the probe reads the die ID (0x2260) rather than trusting a NACK.
+//! a different chip, so the probe checks the documented die IDs rather than trusting a NACK.
 
 use alloc::vec::Vec;
 
@@ -30,6 +30,8 @@ const REG_MASK_ENABLE: u8 = 0x06;
 const REG_DIE_ID: u8 = 0xFF;
 /// The INA226's answer in [`REG_DIE_ID`], which an INA219 at the same address does not give.
 const DIE_ID: u16 = 0x2260;
+/// The other documented silicon revision (TI SBOS547C, register map).
+const DIE_ID_REV1: u16 = 0x2261;
 /// 16 averages of both bus and shunt, 1.1 ms each.
 const CONFIG_POWER_DOWN: u16 = 0x4520;
 const CONFIG_TRIGGERED: u16 = CONFIG_POWER_DOWN | 0b011;
@@ -66,7 +68,7 @@ pub struct Ina226;
 impl Ina226 {
     /// The sensor set up, or `None` if nothing answers at its address or it is not an INA226.
     pub async fn probe<I: I2c>(i2c: &mut I) -> Option<Self> {
-        (register(i2c, ADDRESS, REG_DIE_ID).await? == DIE_ID
+        (matches!(register(i2c, ADDRESS, REG_DIE_ID).await?, DIE_ID | DIE_ID_REV1)
             && write(i2c, ADDRESS, REG_CONFIG, CONFIG_POWER_DOWN).await
             && write(i2c, ADDRESS, REG_CALIBRATION, CALIBRATION).await)
             .then_some(Self)

@@ -74,6 +74,22 @@ fn ina219_reads_the_completed_triggered_sample() {
 }
 
 #[test]
+fn ina226_probe_accepts_documented_revisions_and_rejects_other_devices() {
+    for id in [0x2260, 0x2261] {
+        let script = [Read(0xFF, Ok(id)), Write(0x00, 0x4520), Write(0x05, 2097)];
+        let mut bus = ScriptBus::new(0x44, &script);
+        assert!(block_on(Ina226::probe(&mut bus)).is_some(), "DIE_ID {id:#06x}");
+        bus.assert_finished();
+    }
+    for id in [0, 0x2190, 0x2270, 0xFFFF] {
+        let script = [Read(0xFF, Ok(id))];
+        let mut bus = ScriptBus::new(0x44, &script);
+        assert!(block_on(Ina226::probe(&mut bus)).is_none());
+        bus.assert_finished();
+    }
+}
+
+#[test]
 fn ina226_reads_the_completed_triggered_sample() {
     let script = [
         Read(0xFF, Ok(0x2260)),
