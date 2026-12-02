@@ -3508,3 +3508,139 @@ fn companion_flood_guard_dedup_path_cooldown_and_path_protection() {
     a.poll(later + 100);
     assert!(!only(&frames(&mut a), PUSH_CODE_PATH_UPDATED).is_empty(), "stale path can be replaced by detour");
 }
+
+#[test]
+fn peer_retry_after_rejected_admission_preserves_delivery_contract() {
+    use meshcore::mcrs::SUB_SEND_PEER_DATA;
+
+    let mut observed = Vec::new();
+    for free_slot in [false, true] {
+        let mut air = Air::new();
+        air.link(0, 1);
+        let mut a = companion(1, "Alice");
+        let mut b = companion(2, "Bob");
+        exchange_adverts(&mut air, &mut a, &mut b);
+        let bob = pub_key(&b);
+        assert_eq!(b.app.handle_command(&mut b.ctx, false, "set flood.guard on"), "OK");
+        b.app.connected = false;
+
+        // Fill with ordinary accepted direct messages. No channel or peer frame is
+        // eligible for eviction when the first binary message arrives.
+        for i in 0..OFFLINE_QUEUE_SIZE {
+            let mut f = vec![CMD_SEND_TXT_MSG, TXT_TYPE_PLAIN, 0];
+            f.extend_from_slice(&(T0 + 100 + i as u32).to_le_bytes());
+            f.extend_from_slice(&bob[..6]);
+            f.extend_from_slice(format!("retained-{i}").as_bytes());
+            assert_eq!(cmd(&mut a, &f)[0][0], RESP_CODE_SENT);
+            air.run(&mut [&mut a, &mut b], 5_000);
+            assert_eq!(only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED).len(), 1);
+        }
+        assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE);
+        let peer = |attempt| {
+            let mut f = vec![CMD_MCRS, SUB_SEND_PEER_DATA, attempt];
+            f.extend_from_slice(&(T0 + 50_000).to_le_bytes());
+            f.extend_from_slice(&bob[..6]);
+            f.extend_from_slice(&0x0100u16.to_le_bytes());
+            f.extend_from_slice(b"retry after refusal");
+            f
+        };
+        assert_eq!(cmd(&mut a, &peer(0))[0][0], RESP_CODE_MCRS);
+        air.run(&mut [&mut a, &mut b], 5_000);
+        assert_eq!(b.app.queued_peer_data(), 0);
+        assert!(only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED).is_empty());
+
+        if free_slot {
+            b.app.connected = true;
+            assert_ne!(cmd(&mut b, &[CMD_SYNC_NEXT_MESSAGE])[0][0], RESP_CODE_NO_MORE_MESSAGES);
+            b.app.connected = false;
+        }
+        let sent = cmd(&mut a, &peer(1));
+        let tag = u32::from_le_bytes(sent[0][3..7].try_into().unwrap());
+        air.run(&mut [&mut a, &mut b], 5_000);
+        let confirms = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED);
+        let matching = confirms.iter().filter(|f| u32::from_le_bytes(f[1..5].try_into().unwrap()) == tag).count();
+        observed.push((free_slot, b.app.queued_peer_data(), matching));
+        assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE - usize::from(free_slot));
+    }
+    assert_eq!(observed, vec![(false, 0, 0), (true, 1, 1)],
+        "a rejected first attempt must not turn retries into acknowledged duplicates");
+}
+
+#[test]
+fn peer_duplicate_after_app_delivery_is_acked_without_requeue() {
+    use meshcore::mcrs::{SUB_SEND_PEER_DATA, SUB_SYNC_PEER_DATA};
+
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    exchange_adverts(&mut air, &mut a, &mut b);
+    let bob = pub_key(&b);
+    assert_eq!(b.app.handle_command(&mut b.ctx, false, "set flood.guard on"), "OK");
+    b.app.connected = false;
+
+    let peer = |attempt| {
+        let mut f = vec![CMD_MCRS, SUB_SEND_PEER_DATA, attempt];
+        f.extend_from_slice(&(T0 + 60_000).to_le_bytes());
+        f.extend_from_slice(&bob[..6]);
+        f.extend_from_slice(&0x0100u16.to_le_bytes());
+        f.extend_from_slice(b"accepted then delivered");
+        f
+    };
+
+    let first = cmd(&mut a, &peer(0));
+    let first_tag = u32::from_le_bytes(first[0][3..7].try_into().unwrap());
+    air.run(&mut [&mut a, &mut b], 5_000);
+    let confirms = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED);
+    assert!(confirms.iter().any(|f| u32::from_le_bytes(f[1..5].try_into().unwrap()) == first_tag));
+    assert_eq!(b.app.queued_peer_data(), 1);
+
+    b.app.connected = true;
+    let delivered = cmd(&mut b, &[CMD_MCRS, SUB_SYNC_PEER_DATA]);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0][1], SUB_SYNC_PEER_DATA);
+    assert_eq!(b.app.queued_peer_data(), 0);
+    b.app.connected = false;
+
+    let retry = cmd(&mut a, &peer(1));
+    let retry_tag = u32::from_le_bytes(retry[0][3..7].try_into().unwrap());
+    assert_ne!(first_tag, retry_tag);
+    air.run(&mut [&mut a, &mut b], 5_000);
+    let confirms = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED);
+    assert!(confirms.iter().any(|f| u32::from_le_bytes(f[1..5].try_into().unwrap()) == retry_tag),
+        "a delivered duplicate must still be acknowledged");
+    assert_eq!(b.app.queued_peer_data(), 0, "a delivered duplicate must not be queued again");
+}
+
+#[test]
+fn peer_duplicate_without_guard_is_not_deduped() {
+    use meshcore::mcrs::SUB_SEND_PEER_DATA;
+
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    exchange_adverts(&mut air, &mut a, &mut b);
+    let bob = pub_key(&b);
+    assert_eq!(b.app.handle_command(&mut b.ctx, false, "get flood.guard"), "> off");
+    b.app.connected = false;
+
+    let peer = |attempt| {
+        let mut f = vec![CMD_MCRS, SUB_SEND_PEER_DATA, attempt];
+        f.extend_from_slice(&(T0 + 80_000).to_le_bytes());
+        f.extend_from_slice(&bob[..6]);
+        f.extend_from_slice(&0x0100u16.to_le_bytes());
+        f.extend_from_slice(b"guard off keeps retries");
+        f
+    };
+
+    for attempt in 0..2 {
+        let sent = cmd(&mut a, &peer(attempt));
+        let tag = u32::from_le_bytes(sent[0][3..7].try_into().unwrap());
+        air.run(&mut [&mut a, &mut b], 5_000);
+        let confirms = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED);
+        assert!(confirms.iter().any(|f| u32::from_le_bytes(f[1..5].try_into().unwrap()) == tag),
+            "attempt {attempt} must be acknowledged with the guard off");
+    }
+    assert_eq!(b.app.queued_peer_data(), 2, "guard off must preserve both copies");
+}
