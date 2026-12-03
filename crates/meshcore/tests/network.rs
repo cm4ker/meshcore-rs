@@ -919,6 +919,62 @@ fn wifi_switches_off_without_forgetting_the_network() {
     assert!(NodePrefs::deserialize("wifi_ssid=Home\n").wifi_enabled);
 }
 
+/// MQTT CLI switches reject values other than `on`/`off`, broker/credential changes report reboot,
+/// and clearing `mqtt.iata` resets it to `UNSET`.
+#[test]
+fn mqtt_cli_validates_switches_and_reports_reboot() {
+    let mut r = repeater(1);
+    let cmd = |r: &mut Mesh<Repeater>, c: &str| r.app.handle_command(&mut r.ctx, 0, c);
+
+    // Non-on/off inputs are rejected without altering state or scheduling a reboot.
+    for key in ["mqtt.status", "mqtt.packets", "mqtt.tx", "mqtt.raw", "mqtt.meshcoretel", "mqtt.ommesh"] {
+        assert_eq!(cmd(&mut r, &format!("set {key} 1")), "Err - on or off", "{key}");
+        assert_eq!(cmd(&mut r, &format!("set {key} 0")), "Err - on or off", "{key}");
+        assert_eq!(cmd(&mut r, &format!("set {key}")), "Err - on or off", "{key}");
+        assert!(!r.app.take_effects().network_changed, "{key} invalid input must not reboot");
+    }
+    assert!(cmd(&mut r, "set mqtt.unknown off").starts_with("unknown config:"));
+
+    // Live switches apply immediately without rebooting and do not touch enabled brokers.
+    assert_eq!(cmd(&mut r, "get mqtt.meshcoretel"), "> on");
+    assert_eq!(cmd(&mut r, "set mqtt.status off"), "OK");
+    assert_eq!(cmd(&mut r, "get mqtt.statuscfg"), "> off");
+    assert_eq!(cmd(&mut r, "get mqtt.meshcoretel"), "> on");
+    assert_eq!(cmd(&mut r, "set mqtt.packets off"), "OK");
+    assert_eq!(cmd(&mut r, "get mqtt.packets"), "> off");
+    assert_eq!(cmd(&mut r, "set mqtt.tx on"), "OK");
+    assert_eq!(cmd(&mut r, "get mqtt.tx"), "> on");
+    assert_eq!(cmd(&mut r, "set mqtt.raw on"), "OK");
+    assert_eq!(cmd(&mut r, "get mqtt.raw"), "> on");
+    assert!(!r.app.take_effects().network_changed);
+
+    // Broker switches, iata, owner, and email all schedule a reboot and report it.
+    assert_eq!(cmd(&mut r, "set mqtt.ommesh on"), "OK - rebooting to apply");
+    assert_eq!(cmd(&mut r, "get mqtt.ommesh"), "> on");
+    assert!(r.app.take_effects().network_changed);
+
+    assert_eq!(cmd(&mut r, "set mqtt.meshcoretel off"), "OK - rebooting to apply");
+    assert_eq!(cmd(&mut r, "get mqtt.meshcoretel"), "> off");
+    assert!(r.app.take_effects().network_changed);
+
+    assert_eq!(cmd(&mut r, "set mqtt.iata oms"), "OK - iata OMS, rebooting to apply");
+    assert_eq!(cmd(&mut r, "get mqtt.iata"), "> OMS");
+    assert!(r.app.take_effects().network_changed);
+
+    assert_eq!(cmd(&mut r, "set mqtt.iata"), "OK - iata UNSET, rebooting to apply");
+    assert_eq!(cmd(&mut r, "get mqtt.iata"), "> UNSET");
+    assert!(r.app.take_effects().network_changed);
+
+    assert_eq!(cmd(&mut r, "set mqtt.email user@example.com"), "OK - rebooting to apply");
+    assert_eq!(cmd(&mut r, "get mqtt.email"), "> user@example.com");
+    assert!(r.app.take_effects().network_changed);
+
+    let owner = "aa".repeat(32);
+    assert_eq!(cmd(&mut r, &format!("set mqtt.owner {owner}")), "OK - rebooting to apply");
+    assert_eq!(cmd(&mut r, "get mqtt.owner"), format!("> {}", "AA".repeat(32)));
+    assert!(r.app.take_effects().network_changed);
+}
+
 /// Log `c` in with `password` (zero-hop direct), then ask for telemetry with the inverted
 /// permission mask byte `mask`; the reply's CayenneLPP records.
 fn telemetry(r: &mut Mesh<Repeater>, c: &mut Mesh<Client>, password: &[u8], mask: u8) -> Vec<u8> {

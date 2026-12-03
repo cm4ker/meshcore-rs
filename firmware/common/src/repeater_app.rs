@@ -473,7 +473,7 @@ fn repeater_view(ui: &mut Ui, mesh: &Mesh<Repeater>, info: &ScreenInfo, now: u64
                 (true, true) => Wifi::Up { ssid: p.wifi_ssid.clone(), ip: app.board.wifi_ip.clone().unwrap_or_default() },
             };
             let on: Vec<usize> = (0..meshcore::repeater::MQTT_BROKERS.len())
-                .filter(|&i| info.wifi && p.mqtt_brokers & meshcore::repeater::MQTT_BROKERS[i].1 != 0)
+                .filter(|&i| info.wifi && p.mqtt_iata != "UNSET" && p.mqtt_brokers & meshcore::repeater::MQTT_BROKERS[i].1 != 0)
                 .collect();
             Body::Network(NetInfo {
                 wifi,
@@ -710,55 +710,61 @@ where
         && iata != "UNSET"
     {
         let p = &mesh.app.prefs;
-        let radio_str = uplink::radio_string(p.radio.freq_mhz, p.radio.bw_khz, p.radio.sf, p.radio.cr);
-        let obs = uplink::Observer {
-            name: &p.node_name,
-            device_id: &device_id,
-            model: &model,
-            firmware_version: meshcore::FIRMWARE_VERSION,
-            client_version: &client_version,
-            radio: &radio_str,
-        };
-        let will = uplink::status_json(&obs, mesh.ctx.current_time(), false, None);
-        let prefix = alloc::format!("meshcore/{iata}/{device_id}/");
-        let mut brokers = Vec::new();
-        if mesh.app.prefs.mqtt_brokers & 0x01 != 0 {
-            brokers.push(broker::BrokerConfig {
-                index: 0,
-                host: "meshcoretel.ru",
-                port: 1883,
-                user: "meshcore".into(),
-                password: broker::Credential::Fixed("meshcore"),
-                client_id: alloc::format!("mqtt_meshcoretel-{}", &device_id[..6]),
-                topic_prefix: prefix.clone(),
-                will: will.clone(),
-            });
-        }
         // ommesh over plain TCP, JWT scheme; index 1 is ommesh (see meshcore::repeater::MQTT_BROKERS)
         let ommesh_bit = meshcore::repeater::MQTT_BROKERS[1].1;
-        if mesh.app.prefs.mqtt_brokers & ommesh_bit != 0 {
-            let non_empty = |s: &str| (!s.is_empty()).then(|| String::from(s));
-            brokers.push(broker::BrokerConfig {
-                index: 1,
-                host: "nw.ommesh.ru",
-                port: 1883,
-                user: alloc::format!("v1_{device_id}"),
-                password: broker::Credential::Jwt {
-                    id: self_id.clone(),
-                    owner: non_empty(&mesh.app.prefs.mqtt_owner),
-                    email: non_empty(&mesh.app.prefs.mqtt_email),
-                },
-                client_id: alloc::format!("mqtt_ommesh-{}", &device_id[..6]),
-                topic_prefix: prefix.clone(),
-                will: will.clone(),
-            });
-        }
-        for cfg in brokers {
-            if let Err(e) = broker::spawn(&spawner, stack, cfg) {
-                warn!("MQTT: {e}");
+        let want_meshcoretel = p.mqtt_brokers & 0x01 != 0;
+        let want_ommesh = p.mqtt_brokers & ommesh_bit != 0;
+        if want_meshcoretel || want_ommesh {
+            let radio_str = uplink::radio_string(p.radio.freq_mhz, p.radio.bw_khz, p.radio.sf, p.radio.cr);
+            let obs = uplink::Observer {
+                name: &p.node_name,
+                device_id: &device_id,
+                model: &model,
+                firmware_version: meshcore::FIRMWARE_VERSION,
+                client_version: &client_version,
+                radio: &radio_str,
+            };
+            let will = uplink::status_json(&obs, mesh.ctx.current_time(), false, None);
+            let prefix = alloc::format!("meshcore/{iata}/{device_id}/");
+            let mut brokers = Vec::new();
+            if want_meshcoretel {
+                brokers.push(broker::BrokerConfig {
+                    index: 0,
+                    host: "meshcoretel.ru",
+                    port: 1883,
+                    user: "meshcore".into(),
+                    password: broker::Credential::Fixed("meshcore"),
+                    client_id: alloc::format!("mqtt_meshcoretel-{}", &device_id[..6]),
+                    topic_prefix: prefix.clone(),
+                    will: will.clone(),
+                });
             }
+            if want_ommesh {
+                let non_empty = |s: &str| (!s.is_empty()).then(|| String::from(s));
+                brokers.push(broker::BrokerConfig {
+                    index: 1,
+                    host: "nw.ommesh.ru",
+                    port: 1883,
+                    user: alloc::format!("v1_{device_id}"),
+                    password: broker::Credential::Jwt {
+                        id: self_id.clone(),
+                        owner: non_empty(&p.mqtt_owner),
+                        email: non_empty(&p.mqtt_email),
+                    },
+                    client_id: alloc::format!("mqtt_ommesh-{}", &device_id[..6]),
+                    topic_prefix: prefix.clone(),
+                    will: will.clone(),
+                });
+            }
+            let mut spawned = false;
+            for cfg in brokers {
+                match broker::spawn(&spawner, stack, cfg) {
+                    Ok(()) => spawned = true,
+                    Err(e) => warn!("MQTT: {e}"),
+                }
+            }
+            mesh.app.uplink_enabled = spawned;
         }
-        mesh.app.uplink_enabled = true;
     }
     if let (Some(stack), Some(s), Some(region)) = (station, &store, fw_region) {
         spawner.spawn(fwstore::fetch_task(stack, s.clone(), region).unwrap());

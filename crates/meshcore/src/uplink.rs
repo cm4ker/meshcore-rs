@@ -20,9 +20,14 @@ pub const MIN_TOKEN_TIME: u32 = 1_735_689_600;
 pub const TOKEN_LIFETIME_SECS: u32 = 3600;
 pub const STATUS_INTERVAL_SECS: u32 = 300;
 
-/// Uppercase, `[A-Za-z0-9_-]` only, at most 7 characters.
+/// Uppercase, `[A-Za-z0-9_-]` only, at most 7 characters; empty resets to `UNSET`.
 pub fn sanitize_iata(s: &str) -> String {
-    s.chars()
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return String::from("UNSET");
+    }
+    trimmed
+        .chars()
         .take(7)
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c.to_ascii_uppercase() } else { '_' })
         .collect()
@@ -465,6 +470,9 @@ mod tests {
         assert!(j.contains(",\"stats\":{\"battery_mv\":4100,\"uptime_secs\":0,\"errors\":0,\"queue_len\":0,\"noise_floor\":-112,"));
         assert_eq!(radio_string(868.731, 62.5, 7, 7), "868.731018,62.5,7,7");
         assert_eq!(sanitize_iata("oms!long"), "OMS_LON");
+        assert_eq!(sanitize_iata("  oms  "), "OMS");
+        assert_eq!(sanitize_iata(""), "UNSET");
+        assert_eq!(sanitize_iata("   "), "UNSET");
     }
 
     #[test]
