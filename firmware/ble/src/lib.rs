@@ -26,7 +26,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use att::Att;
-use crypto::{Addr, flip};
+use crypto::{Addr, AesEncrypt, flip};
 use smp::Smp;
 
 /// Bonds kept: the oldest goes when one more comes.
@@ -54,9 +54,9 @@ pub struct Bond {
 
 impl Bond {
     /// The peer at `address` of type `kind`, as it connected, is this bond's.
-    fn matches(&self, kind: u8, address: &[u8; 6]) -> bool {
+    fn matches(&self, aes: AesEncrypt, kind: u8, address: &[u8; 6]) -> bool {
         (self.kind == kind && self.address == *address)
-            || (kind == 1 && self.irk != [0; 16] && crypto::resolves(&self.irk, address))
+            || (kind == 1 && self.irk != [0; 16] && crypto::resolves(aes, &self.irk, address))
     }
 
     fn same_peer(&self, other: &Bond) -> bool {
@@ -108,6 +108,8 @@ pub struct Config {
     pub frame_max: usize,
     /// Fills a buffer with random bytes, good enough for keys.
     pub random: fn(&mut [u8]),
+    /// Single-block AES-128 encryption in place, shared with the firmware's crypto core.
+    pub aes_encrypt: AesEncrypt,
 }
 
 /// Why a pairing ended without a key. The reasons are the Security Manager's ([Vol 3] Part H,
@@ -546,7 +548,7 @@ impl Host {
         if self.connection.is_some() {
             return; // one peer at a time, and the controller advertises to no second
         }
-        let bond = self.config.bonds.iter().find(|b| b.matches(kind, &address)).cloned();
+        let bond = self.config.bonds.iter().find(|b| b.matches(self.config.aes_encrypt, kind, &address)).cloned();
         // a bonded peer that comes back finds its notifications as it left them
         let cccd = match (&bond, &self.kept_cccd) {
             (Some(bond), Some((kept, cccd))) if bond.same_peer(kept) => *cccd,
@@ -721,6 +723,7 @@ fn env<'a>(config: &Config, peer: Addr, out: &'a mut Out, now: u32) -> smp::Env<
     smp::Env {
         out,
         random: config.random,
+        aes_encrypt: config.aes_encrypt,
         local: [1, address[0], address[1], address[2], address[3], address[4], address[5]],
         peer,
         irk: config.irk,

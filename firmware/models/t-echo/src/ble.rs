@@ -99,6 +99,7 @@ pub async fn ble_task(sdc: SoftdeviceController<'static>, params: Params) {
         bonds: bonds_from_bytes(&params.bonds),
         frame_max: MAX_FRAME_SIZE,
         random,
+        aes_encrypt: meshcore::crypto::aes128_encrypt_block,
     });
     let mut packet = [0u8; PACKET_MAX];
     let mut connected = false;

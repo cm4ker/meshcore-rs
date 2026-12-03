@@ -36,6 +36,7 @@ fn config(passkey: Option<u32>, bonds: Vec<Bond>) -> Config {
         bonds,
         frame_max: 176,
         random,
+        aes_encrypt: crypto::test_encrypt,
     }
 }
 
@@ -237,7 +238,7 @@ impl Peer {
 
     fn private_address(irk: &[u8; 16], n: u8) -> [u8; 6] {
         let prand = [0x40 | n & 0x3F, n, 0x5A];
-        let hash = crypto::ah(&flip(*irk), prand);
+        let hash = crypto::ah(crypto::test_encrypt, &flip(*irk), prand);
         [hash[2], hash[1], hash[0], prand[2], prand[1], prand[0]]
     }
 
@@ -288,7 +289,7 @@ impl Peer {
             let z = 0x80 | (passkey >> round) as u8 & 1;
             random(&mut na);
             let mut pdu = vec![0x03];
-            pdu.extend_from_slice(&flip(crypto::f4(&pka, &pkb, &na, z)));
+            pdu.extend_from_slice(&flip(crypto::f4(crypto::test_encrypt, &pka, &pkb, &na, z)));
             sim.say(smp::CID, &pdu);
             let confirm = sim.hear(smp::CID);
             failed(&confirm)?;
@@ -300,19 +301,19 @@ impl Peer {
             failed(&nonce)?;
             assert_eq!(nonce[0], 0x04);
             nb = flip(nonce[1..].try_into().unwrap());
-            assert_eq!(confirm[1..], flip(crypto::f4(&pkb, &pka, &nb, z)), "round {round}");
+            assert_eq!(confirm[1..], flip(crypto::f4(crypto::test_encrypt, &pkb, &pka, &nb, z)), "round {round}");
         }
 
-        let (mac_key, ltk) = crypto::f5(&dh_key, &na, &nb, &self.addr(), &device);
+        let (mac_key, ltk) = crypto::f5(crypto::test_encrypt, &dh_key, &na, &nb, &self.addr(), &device);
         let mut r = [0u8; 16];
         r[12..].copy_from_slice(&passkey.to_be_bytes());
-        let ea = crypto::f6(&mac_key, &na, &nb, &r, &[f[2], f[1], f[0]], &self.addr(), &device);
+        let ea = crypto::f6(crypto::test_encrypt, &mac_key, &na, &nb, &r, &[f[2], f[1], f[0]], &self.addr(), &device);
         let mut pdu = vec![0x0D];
         pdu.extend_from_slice(&flip(ea));
         sim.say(smp::CID, &pdu);
         let check = sim.hear(smp::CID);
         failed(&check)?;
-        let eb = crypto::f6(&mac_key, &nb, &na, &r, &[0x0D, 0, 0x00], &device, &self.addr());
+        let eb = crypto::f6(crypto::test_encrypt, &mac_key, &nb, &na, &r, &[0x0D, 0, 0x00], &device, &self.addr());
         assert_eq!((check[0], &check[1..]), (0x0D, &flip(eb)[..]));
 
         // encryption with the new key, then the identities: the device's first

@@ -1,3 +1,5 @@
+cargo-features = ["panic-immediate-abort"]
+
 [package]
 edition      = "2024"
 name         = "t3s3"
@@ -43,6 +45,8 @@ debug         = 2
 lto           = 'fat'
 # for size before speed, as on the other boards: 34 KB less than "s"
 opt-level     = 'z'
+# strips panic fmt/unwind glue (~93 KB flash), matching heltec and xiao-c6; dev keeps backtraces.
+panic         = 'immediate-abort'
 
 [patch.crates-io]
 # fixed BLE passkey support, see ../../vendor/README.md

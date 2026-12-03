@@ -1195,7 +1195,6 @@ version = "0.9.0"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
- "miniz_oxide",
  "sha2",
 ]
 

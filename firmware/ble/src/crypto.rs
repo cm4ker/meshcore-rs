@@ -14,6 +14,11 @@ pub fn flip<const N: usize>(mut v: [u8; N]) -> [u8; N] {
 /// A device address as the functions take it: its type (0 public, 1 random), then the address.
 pub type Addr = [u8; 7];
 
+/// Single-block AES-128 encryption in place, supplied by the caller so the firmware keeps one
+/// AES implementation and S-box across LoRa and BLE.
+pub type AesEncrypt = fn(&[u8; 16], &mut [u8; 16]);
+
+#[cfg(test)]
 #[rustfmt::skip]
 const SBOX: [u8; 256] = [
     0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
@@ -34,13 +39,14 @@ const SBOX: [u8; 256] = [
     0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
 ];
 
+#[cfg(test)]
 #[inline(always)]
 fn xtime(a: u8) -> u8 {
     (a << 1) ^ ((a >> 7).wrapping_neg() & 0x1b)
 }
 
-#[inline(never)]
-fn encrypt(key: &[u8; 16], s: &mut [u8; 16]) {
+#[cfg(test)]
+pub(crate) fn test_encrypt(key: &[u8; 16], s: &mut [u8; 16]) {
     let mut rk = *key;
     for i in 0..16 {
         s[i] ^= rk[i];
@@ -67,7 +73,6 @@ fn encrypt(key: &[u8; 16], s: &mut [u8; 16]) {
                 s[i + 3] = a3 ^ x ^ xtime(a3 ^ a0);
             }
         }
-        // On-the-fly AES-128 round key schedule (16 bytes RAM, no expanded table)
         let prev = rk;
         let mut w = [SBOX[prev[13] as usize] ^ rcon, SBOX[prev[14] as usize], SBOX[prev[15] as usize], SBOX[prev[12] as usize]];
         rcon = xtime(rcon);
@@ -82,7 +87,7 @@ fn encrypt(key: &[u8; 16], s: &mut [u8; 16]) {
 }
 
 /// AES-CMAC (RFC 4493) of the parts taken as one message.
-pub fn cmac(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
+pub fn cmac(aes: AesEncrypt, key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
     // a 128-bit value times x in GF(2^128)
     fn double(v: &mut [u8; 16]) {
         let carry = v[0] >> 7;
@@ -92,7 +97,7 @@ pub fn cmac(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
         v[15] = (v[15] << 1) ^ (carry * 0x87);
     }
     let mut last_key = [0u8; 16];
-    encrypt(key, &mut last_key);
+    aes(key, &mut last_key);
     double(&mut last_key); // K1: for a whole last block
 
     // the block that is filling; one is encrypted only once more bytes follow it
@@ -102,7 +107,7 @@ pub fn cmac(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
             for (s, b) in state.iter_mut().zip(block) {
                 *s ^= b;
             }
-            encrypt(key, &mut state);
+            aes(key, &mut state);
             filled = 0;
         }
         block[filled] = byte;
@@ -116,44 +121,46 @@ pub fn cmac(key: &[u8; 16], parts: &[&[u8]]) -> [u8; 16] {
     for ((s, b), k) in state.iter_mut().zip(block).zip(last_key) {
         *s ^= b ^ k;
     }
-    encrypt(key, &mut state);
+    aes(key, &mut state);
     state
 }
 
 /// The confirm value of LE Secure Connections (2.2.6): `x` commits to the public key X
 /// coordinates `u`, `v` and to `z`.
-pub fn f4(u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], z: u8) -> [u8; 16] {
-    cmac(x, &[u, v, &[z]])
+pub fn f4(aes: AesEncrypt, u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], z: u8) -> [u8; 16] {
+    cmac(aes, x, &[u, v, &[z]])
 }
 
 /// The key of the check values and the long term key (2.2.7), from the Diffie-Hellman key, both
 /// nonces and both addresses, the central's first.
-pub fn f5(dh_key: &[u8; 32], n1: &[u8; 16], n2: &[u8; 16], a1: &Addr, a2: &Addr) -> ([u8; 16], [u8; 16]) {
+pub fn f5(aes: AesEncrypt, dh_key: &[u8; 32], n1: &[u8; 16], n2: &[u8; 16], a1: &Addr, a2: &Addr) -> ([u8; 16], [u8; 16]) {
     const SALT: [u8; 16] = 0x6C88_8391_AAF5_A538_6037_0BDB_5A60_83BE_u128.to_be_bytes();
-    let t = cmac(&SALT, &[dh_key]);
-    let half = |counter: u8| cmac(&t, &[&[counter], b"btle", n1, n2, a1, a2, &[1, 0]]);
+    let t = cmac(aes, &SALT, &[dh_key]);
+    let half = |counter: u8| cmac(aes, &t, &[&[counter], b"btle", n1, n2, a1, a2, &[1, 0]]);
     (half(0), half(1))
 }
 
 /// A check value (2.2.8): what each side proves the pairing with. `io_cap` is the sender's
 /// AuthReq, OOB flag and IO capability, in this order.
-pub fn f6(mac_key: &[u8; 16], n1: &[u8; 16], n2: &[u8; 16], r: &[u8; 16], io_cap: &[u8; 3], a1: &Addr, a2: &Addr) -> [u8; 16] {
-    cmac(mac_key, &[n1, n2, r, io_cap, a1, a2])
+pub fn f6(
+    aes: AesEncrypt, mac_key: &[u8; 16], n1: &[u8; 16], n2: &[u8; 16], r: &[u8; 16], io_cap: &[u8; 3], a1: &Addr, a2: &Addr,
+) -> [u8; 16] {
+    cmac(aes, mac_key, &[n1, n2, r, io_cap, a1, a2])
 }
 
 /// The hash of a resolvable private address (2.2.2), from the key and the address's random part.
-pub fn ah(irk: &[u8; 16], prand: [u8; 3]) -> [u8; 3] {
+pub fn ah(aes: AesEncrypt, irk: &[u8; 16], prand: [u8; 3]) -> [u8; 3] {
     let mut block = [0u8; 16];
     block[13..].copy_from_slice(&prand);
-    encrypt(irk, &mut block);
+    aes(irk, &mut block);
     [block[13], block[14], block[15]]
 }
 
 /// Whether `address` (as on the air) is a resolvable private address made with the identity
 /// resolving key `irk` (as on the air).
-pub fn resolves(irk: &[u8; 16], address: &[u8; 6]) -> bool {
+pub fn resolves(aes: AesEncrypt, irk: &[u8; 16], address: &[u8; 6]) -> bool {
     let prand = [address[5], address[4], address[3]];
-    prand[0] & 0xC0 == 0x40 && ah(&flip(*irk), prand) == [address[2], address[1], address[0]]
+    prand[0] & 0xC0 == 0x40 && ah(aes, &flip(*irk), prand) == [address[2], address[1], address[0]]
 }
 
 /// The debug key pair's public key ([Vol 3] Part H, Section 2.3.5.6.1): anyone can listen in on a
@@ -211,13 +218,13 @@ mod tests {
             "6bc1bee2 2e409f96 e93d7e11 7393172a ae2d8a57 1e03ac9c 9eb76fac 45af8e51
              30c81c46 a35ce411 e5fbc119 1a0a52ef f69f2445 df4f9b17 ad2b417b e66c3710",
         );
-        assert_eq!(cmac(&key, &[]), bytes("bb1d6929 e9593728 7fa37d12 9b756746"));
-        assert_eq!(cmac(&key, &[&message[..16]]), bytes("070a16b4 6b4d4144 f79bdd9d d04a287c"));
-        assert_eq!(cmac(&key, &[&message[..40]]), bytes("dfa66747 de9ae630 30ca3261 1497c827"));
-        assert_eq!(cmac(&key, &[&message]), bytes("51f0bebf 7e3b9d92 fc497417 79363cfe"));
+        assert_eq!(cmac(test_encrypt, &key, &[]), bytes("bb1d6929 e9593728 7fa37d12 9b756746"));
+        assert_eq!(cmac(test_encrypt, &key, &[&message[..16]]), bytes("070a16b4 6b4d4144 f79bdd9d d04a287c"));
+        assert_eq!(cmac(test_encrypt, &key, &[&message[..40]]), bytes("dfa66747 de9ae630 30ca3261 1497c827"));
+        assert_eq!(cmac(test_encrypt, &key, &[&message]), bytes("51f0bebf 7e3b9d92 fc497417 79363cfe"));
         // in parts, as the functions give it
-        assert_eq!(cmac(&key, &[&message[..3], &[], &message[3..40]]), bytes("dfa66747 de9ae630 30ca3261 1497c827"));
-        assert_eq!(cmac(&key, &[&message[..16], &message[16..]]), bytes("51f0bebf 7e3b9d92 fc497417 79363cfe"));
+        assert_eq!(cmac(test_encrypt, &key, &[&message[..3], &[], &message[3..40]]), bytes("dfa66747 de9ae630 30ca3261 1497c827"));
+        assert_eq!(cmac(test_encrypt, &key, &[&message[..16], &message[16..]]), bytes("51f0bebf 7e3b9d92 fc497417 79363cfe"));
     }
 
     const U: &str = "20b003d2 f297be2c 5e2c83a7 e9f9a5b9 eff49111 acf4fddb cc030148 0e359de6";
@@ -230,15 +237,15 @@ mod tests {
     /// [Vol 3] Part H, Appendix D.2 to D.4.
     #[test]
     fn functions_of_the_specification() {
-        assert_eq!(f4(&bytes(U), &bytes(V), &bytes(N1), 0), bytes("f2c916f1 07a9bd1c f1eda1be a974872d"));
+        assert_eq!(f4(test_encrypt, &bytes(U), &bytes(V), &bytes(N1), 0), bytes("f2c916f1 07a9bd1c f1eda1be a974872d"));
 
         let dh_key = bytes("ec0234a3 57c8ad05 341010a6 0a397d9b 99796b13 b4f866f1 868d34f3 73bfa698");
-        let (mac_key, ltk) = f5(&dh_key, &bytes(N1), &bytes(N2), &bytes(A1), &bytes(A2));
+        let (mac_key, ltk) = f5(test_encrypt, &dh_key, &bytes(N1), &bytes(N2), &bytes(A1), &bytes(A2));
         assert_eq!(ltk, bytes("69867911 69d7cd23 980522b5 94750a38"));
         assert_eq!(mac_key, bytes("2965f176 a1084a02 fd3f6a20 ce636e20"));
 
         let r = bytes("12a3343b b453bb54 08da42d2 0c2d0fc8");
-        let check = f6(&mac_key, &bytes(N1), &bytes(N2), &r, &[1, 1, 2], &bytes(A1), &bytes(A2));
+        let check = f6(test_encrypt, &mac_key, &bytes(N1), &bytes(N2), &r, &[1, 1, 2], &bytes(A1), &bytes(A2));
         assert_eq!(check, bytes("e3c47398 9cd0e8c5 d26c0b09 da958f61"));
     }
 
@@ -246,15 +253,15 @@ mod tests {
     #[test]
     fn private_addresses() {
         let irk = bytes("ec0234a3 57c8ad05 341010a6 0a397d9b");
-        assert_eq!(ah(&irk, [0x70, 0x81, 0x94]), [0x0d, 0xfb, 0xaa]);
+        assert_eq!(ah(test_encrypt, &irk, [0x70, 0x81, 0x94]), [0x0d, 0xfb, 0xaa]);
         // prand 708194 and its hash, as the address 70:81:94:0D:FB:AA goes on the air
-        assert!(resolves(&flip(irk), &[0xaa, 0xfb, 0x0d, 0x94, 0x81, 0x70]));
-        assert!(!resolves(&flip(irk), &[0xab, 0xfb, 0x0d, 0x94, 0x81, 0x70]));
+        assert!(resolves(test_encrypt, &flip(irk), &[0xaa, 0xfb, 0x0d, 0x94, 0x81, 0x70]));
+        assert!(!resolves(test_encrypt, &flip(irk), &[0xab, 0xfb, 0x0d, 0x94, 0x81, 0x70]));
 
         let irk = flip(bytes("8b3958c1 58ed6446 7bd27bc9 0d3cf54d"));
-        assert!(resolves(&irk, &[0x92, 0xF2, 0x8F, 0x84, 0x72, 0x4F]));
+        assert!(resolves(test_encrypt, &irk, &[0x92, 0xF2, 0x8F, 0x84, 0x72, 0x4F]));
         // a static address is none of them
-        assert!(!resolves(&irk, &[0x92, 0xF2, 0x8F, 0x84, 0x72, 0xCF]));
+        assert!(!resolves(test_encrypt, &irk, &[0x92, 0xF2, 0x8F, 0x84, 0x72, 0xCF]));
     }
 
     /// [Vol 2] Part G, Section 7.1.2: both sets of P-256 sample data.

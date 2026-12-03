@@ -796,7 +796,6 @@ dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
  "meshcore-inplace",
- "miniz_oxide",
  "sha2",
 ]
 

@@ -189,6 +189,13 @@ pub const fn padded_len(len: usize) -> usize {
     len.div_ceil(CIPHER_BLOCK_SIZE) * CIPHER_BLOCK_SIZE
 }
 
+/// Encrypt one 16-byte block in place with AES-128 (shared with BLE SMP to avoid a second S-box).
+#[inline(never)]
+pub fn aes128_encrypt_block(key: &[u8; CIPHER_KEY_SIZE], block: &mut [u8; CIPHER_BLOCK_SIZE]) {
+    let rk = expand_key(key);
+    encrypt_block(&rk, block);
+}
+
 /// AES-128-ECB encrypt, final block zero-padded. Returns bytes written (multiple of 16).
 #[inline(never)]
 pub fn encrypt(secret: &[u8], dest: &mut [u8], src: &[u8]) -> usize {
@@ -255,6 +262,9 @@ mod tests {
         let mut ct = [0u8; 16];
         assert_eq!(encrypt(&key, &mut ct, &pt), 16);
         assert_eq!(hex::encode(ct), "69c4e0d86a7b0430d8cdb78070b4c55a");
+        let mut block: [u8; 16] = pt.as_slice().try_into().unwrap();
+        aes128_encrypt_block(key.as_slice().try_into().unwrap(), &mut block);
+        assert_eq!(block, ct);
         let mut back = [0u8; 16];
         decrypt(&key, &mut back, &ct);
         assert_eq!(&back[..], &pt[..]);

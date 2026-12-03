@@ -20,6 +20,7 @@ pub mod fwshare;
 pub mod fwstate;
 pub mod gps;
 pub mod identity;
+mod inflate;
 pub mod lpp;
 pub mod mcrs;
 pub mod mesh;

@@ -7,7 +7,7 @@
 
 use alloc::boxed::Box;
 
-use crate::crypto::{self, Addr, KeyPair, flip};
+use crate::crypto::{self, Addr, AesEncrypt, KeyPair, flip};
 use crate::{Bond, Event, Failure, Out};
 
 /// The Security Manager's channel.
@@ -104,6 +104,7 @@ struct Session {
 pub(crate) struct Env<'a> {
     pub out: &'a mut Out,
     pub random: fn(&mut [u8]),
+    pub aes_encrypt: AesEncrypt,
     /// This device's address and the peer's, as the connection was made with them.
     pub local: Addr,
     pub peer: Addr,
@@ -296,7 +297,7 @@ impl Smp {
         session.confirm.reverse();
         (env.random)(&mut session.nonce);
         let key_x: [u8; 32] = keys.public[..32].try_into().map_err(|_| Some(Reason::Unspecified))?;
-        let confirm = crypto::f4(&key_x, &session.peer_key_x, &session.nonce, bit(session.passkey, round));
+        let confirm = crypto::f4(env.aes_encrypt, &key_x, &session.peer_key_x, &session.nonce, bit(session.passkey, round));
         send16(env.out, PAIRING_CONFIRM, &confirm);
         self.stage = Stage::Random(round);
         Ok(())
@@ -309,7 +310,7 @@ impl Smp {
         session.peer_nonce.copy_from_slice(payload);
         session.peer_nonce.reverse();
         let key_x: [u8; 32] = keys.public[..32].try_into().map_err(|_| Some(Reason::Unspecified))?;
-        if crypto::f4(&session.peer_key_x, &key_x, &session.peer_nonce, bit(session.passkey, round)) != session.confirm {
+        if crypto::f4(env.aes_encrypt, &session.peer_key_x, &key_x, &session.peer_nonce, bit(session.passkey, round)) != session.confirm {
             return Err(Some(Reason::ConfirmValueFailed));
         }
         send16(env.out, PAIRING_RANDOM, &session.nonce);
@@ -321,20 +322,22 @@ impl Smp {
     /// exchanged; the long term key comes of the same.
     fn check(&mut self, payload: &[u8], env: &mut Env<'_>) -> Result<(), Option<Reason>> {
         let session = self.session.as_mut().ok_or(Some(Reason::Unspecified))?;
-        let (mac_key, ltk) = crypto::f5(&session.dh_key, &session.peer_nonce, &session.nonce, &env.peer, &env.local);
+        let (mac_key, ltk) = crypto::f5(env.aes_encrypt, &session.dh_key, &session.peer_nonce, &session.nonce, &env.peer, &env.local);
         let mut passkey = [0u8; 16];
         passkey[12..].copy_from_slice(&session.passkey.to_be_bytes());
         // AuthReq, OOB flag, IO capability
         let io = |f: &[u8; 6]| [f[2], f[1], f[0]];
-        let theirs =
-            crypto::f6(&mac_key, &session.peer_nonce, &session.nonce, &passkey, &io(&session.request), &env.peer, &env.local);
+        let theirs = crypto::f6(
+            env.aes_encrypt, &mac_key, &session.peer_nonce, &session.nonce, &passkey, &io(&session.request), &env.peer, &env.local,
+        );
         let mut given = [0u8; 16];
         given.copy_from_slice(payload);
         if flip(given) != theirs {
             return Err(Some(Reason::DhKeyCheckFailed));
         }
-        let ours =
-            crypto::f6(&mac_key, &session.nonce, &session.peer_nonce, &passkey, &io(&session.response), &env.local, &env.peer);
+        let ours = crypto::f6(
+            env.aes_encrypt, &mac_key, &session.nonce, &session.peer_nonce, &passkey, &io(&session.response), &env.local, &env.peer,
+        );
         send16(env.out, PAIRING_DHKEY_CHECK, &ours);
         session.bond.ltk = flip(ltk);
         self.stage = Stage::Encryption;

@@ -1265,7 +1265,7 @@ fn inflate(target: &mut dyn FirmwareTarget, src: u32, len: u32, sink: &mut dyn S
 
 /// A zlib stream inflated as it comes, piece by piece, its output handed to a sink a sector at a time.
 struct Inflater {
-    state: Box<miniz_oxide::inflate::core::DecompressorOxide>,
+    state: Box<crate::inflate::Inflate>,
     /// The deflate dictionary, and the output on its way to the sink: a wrapping buffer.
     window: Vec<u8>,
     produced: usize,
@@ -1276,14 +1276,9 @@ struct Inflater {
 impl Inflater {
     const WINDOW: usize = 32 * 1024;
 
+    #[inline(never)]
     fn new() -> Self {
-        // straight on the heap: `Box::new(DecompressorOxide::new())` builds its ~11 KB on the stack
-        // first, and the firmware commits from its main loop, whose stack overflowed with it
-        // SAFETY: every field of the decompressor is an integer or an array of integers, and the
-        // state enum's first variant (Start) is 0, so all zeroes is a valid value; `init` resets it
-        let mut state: Box<miniz_oxide::inflate::core::DecompressorOxide> = unsafe { Box::new_zeroed().assume_init() };
-        state.init();
-        Self { state, window: vec![0u8; Self::WINDOW], produced: 0, flushed: 0, done: false }
+        Self { state: Box::new(crate::inflate::Inflate::new(true)), window: vec![0u8; Self::WINDOW], produced: 0, flushed: 0, done: false }
     }
 
     /// Inflate `input` into `sink`; `more`: the stream goes on after it. Input after the stream's
@@ -1291,19 +1286,15 @@ impl Inflater {
     fn feed(
         &mut self, target: &mut dyn FirmwareTarget, mut input: &[u8], more: bool, sink: &mut dyn Sink,
     ) -> Result<(), OtaError> {
-        use miniz_oxide::inflate::TINFLStatus;
-        use miniz_oxide::inflate::core::decompress_with_limit;
-        use miniz_oxide::inflate::core::inflate_flags::{TINFL_FLAG_HAS_MORE_INPUT, TINFL_FLAG_PARSE_ZLIB_HEADER};
+        use crate::inflate::Status;
 
         while !self.done {
-            let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | if more { TINFL_FLAG_HAS_MORE_INPUT } else { 0 };
             let room = Self::WINDOW - (self.produced - self.flushed);
             let at = self.produced % Self::WINDOW;
-            let (status, consumed, written) =
-                decompress_with_limit(&mut self.state, input, &mut self.window, at, room, flags);
+            let (status, consumed, written) = self.state.decompress(input, &mut self.window, at, room, true);
             input = &input[consumed..];
             self.produced += written;
-            self.done = status == TINFLStatus::Done;
+            self.done = status == Status::Done;
             // hand whole sectors (and the tail at the end) out of the window, in contiguous runs
             while self.produced - self.flushed >= SECTOR_SIZE as usize || (self.done && self.produced > self.flushed) {
                 let start = self.flushed % Self::WINDOW;
@@ -1312,10 +1303,10 @@ impl Inflater {
                 self.flushed += n;
             }
             match status {
-                TINFLStatus::Done => {}
+                Status::Done => {}
                 // all of this piece is in: wait for the next one, if the stream goes on
-                TINFLStatus::NeedsMoreInput if input.is_empty() && more => return Ok(()),
-                TINFLStatus::NeedsMoreInput | TINFLStatus::HasMoreOutput if consumed + written > 0 => {}
+                Status::NeedInput if input.is_empty() && more => return Ok(()),
+                Status::NeedInput | Status::NeedOutput if consumed + written > 0 => {}
                 _ => return Err(OtaError::BadImage),
             }
         }
@@ -1323,26 +1314,21 @@ impl Inflater {
     }
 }
 
-/// Inflate a raw DEFLATE stream of known uncompressed length `out_len`, reusing the heap-allocated
-/// `DecompressorOxide` path (never putting its ~11 KiB state on the stack).
+/// Inflate a raw DEFLATE stream of known uncompressed length `out_len`.
+#[inline(never)]
 pub fn inflate_raw(data: &[u8], out_len: usize) -> Option<Vec<u8>> {
-    use miniz_oxide::inflate::TINFLStatus;
-    use miniz_oxide::inflate::core::decompress_with_limit;
-    use miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    use crate::inflate::{Inflate, Status};
 
-    // SAFETY: same invariant as `Inflater::new()` above.
-    let mut state: Box<miniz_oxide::inflate::core::DecompressorOxide> = unsafe { Box::new_zeroed().assume_init() };
-    state.init();
+    let mut state = Box::new(Inflate::new(false));
     let mut out = vec![0u8; out_len];
-    let (status, _, written) =
-        decompress_with_limit(&mut state, data, &mut out, 0, out_len, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
-    (status == TINFLStatus::Done && written == out_len).then_some(out)
+    let (status, _, written) = state.decompress(data, &mut out, 0, out_len, false);
+    (status == Status::Done && written == out_len).then_some(out)
 }
 
 /// A delta applied as its chunks come, in order: for a slot without the room to keep the patch
 /// beside the image it makes.
 struct Stream {
-    /// Freed once the zlib stream ends, so its ~43 KiB state does not sit on the heap during commit.
+    /// Freed once the zlib stream ends, so its ~33 KiB state does not sit on the heap during commit.
     inflater: Option<Inflater>,
     patcher: Patcher,
     /// The chunk to take next.
