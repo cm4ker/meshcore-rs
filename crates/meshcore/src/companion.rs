@@ -612,23 +612,29 @@ impl CompanionGuard {
         self.extra_acks.iter_mut().find(|e| e.as_ref().is_some_and(|e| e.ack == ack)).and_then(Option::take)
     }
 
+    /// Hashes one peer payload and returns its seen-cache entry when it is new. The entry is not
+    /// inserted until [`Self::peer_data_mark_seen`] runs, so a rejected admission leaves the cache
+    /// untouched and a retry can still be delivered.
     #[cold]
     #[inline(never)]
     #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
-    fn peer_data_is_dup(&mut self, sender: [u8; 6], timestamp: u32, app_id: u16, payload: &[u8]) -> bool {
+    fn peer_data_new(&self, sender: [u8; 6], timestamp: u32, app_id: u16, payload: &[u8]) -> Option<PeerDataSeen> {
         let mut hash = [0u8; 8];
         crypto::sha256(&mut hash, &[payload]);
         let entry = PeerDataSeen { sender, timestamp, app_id, hash };
-        if self.peer_data_seen.contains(&entry) {
-            return true;
-        }
+        (!self.peer_data_seen.contains(&entry)).then_some(entry)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[cfg_attr(target_arch = "arm", unsafe(link_section = ".mcrs"))]
+    fn peer_data_mark_seen(&mut self, entry: PeerDataSeen) {
         if self.peer_data_seen.len() < PEER_DATA_SEEN_SIZE {
             self.peer_data_seen.push(entry);
         } else {
             self.peer_data_seen[self.next_peer_seen] = entry;
             self.next_peer_seen = (self.next_peer_seen + 1) % PEER_DATA_SEEN_SIZE;
         }
-        false
     }
 
     #[cold]
@@ -1451,8 +1457,16 @@ impl Companion {
 
         let sender_prefix: [u8; 6] = self.contacts[idx].id.pub_key[..6].try_into().unwrap();
         let sender_ts = read_u32(data, 0);
-        let duplicate = self.prefs.flood_guard
-            && self.guard_mut().peer_data_is_dup(sender_prefix, sender_ts, app_id, &data[8..8 + payload_len]);
+        // Check without recording: a packet is only "seen" once it is actually queued, so a
+        // refused admission cannot ACK a later retry as a duplicate.
+        let mut pending_seen = None;
+        let mut duplicate = false;
+        if self.prefs.flood_guard {
+            match self.guard_mut().peer_data_new(sender_prefix, sender_ts, app_id, &data[8..8 + payload_len]) {
+                Some(entry) => pending_seen = Some(entry),
+                None => duplicate = true,
+            }
+        }
 
         if !duplicate {
             let mut f = [0u8; MAX_FRAME_SIZE];
@@ -1480,6 +1494,9 @@ impl Companion {
                 }
             }
             self.offline_queue.push_back(f[..17 + payload_len].to_vec());
+            if let Some(entry) = pending_seen {
+                self.guard_mut().peer_data_mark_seen(entry);
+            }
             self.write_frame(&[PUSH_CODE_MCRS, crate::mcrs::SUB_PEER_DATA_WAITING]);
         }
 
