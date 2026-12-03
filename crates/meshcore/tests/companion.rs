@@ -145,6 +145,19 @@ fn sync_messages(m: &mut Mesh<Companion>) -> Vec<Vec<u8>> {
     out
 }
 
+/// Send one peer-data datagram; return its route flag and ACK tag.
+fn send_peer_data(m: &mut Mesh<Companion>, to: &[u8; 32], timestamp: u32, payload: &[u8]) -> (u8, u32) {
+    let mut f = vec![CMD_MCRS, meshcore::mcrs::SUB_SEND_PEER_DATA, 0];
+    f.extend_from_slice(&timestamp.to_le_bytes());
+    f.extend_from_slice(&to[..6]);
+    f.extend_from_slice(&0x0100u16.to_le_bytes());
+    f.extend_from_slice(payload);
+    let sent = cmd(m, &f);
+    assert_eq!(sent[0][0], RESP_CODE_MCRS);
+    assert_eq!(sent[0][1], meshcore::mcrs::SUB_SEND_PEER_DATA);
+    (sent[0][2], u32::from_le_bytes(sent[0][3..7].try_into().unwrap()))
+}
+
 /// Advertise both ways (zero hop) so each side has the other as a contact.
 fn exchange_adverts(air: &mut Air, a: &mut Mesh<Companion>, b: &mut Mesh<Companion>) {
     assert_eq!(cmd(a, &[CMD_SEND_SELF_ADVERT, 0]), vec![vec![RESP_CODE_OK]]);
@@ -698,6 +711,194 @@ fn offline_queue_drops_channel_messages_first() {
     let msgs = sync_messages(&mut b);
     assert_eq!(msgs.last().unwrap()[0], RESP_CODE_CONTACT_MSG_RECV_V3);
     assert_eq!(&msgs.last().unwrap()[16..], b"important");
+}
+
+#[test]
+fn peer_data_admission_evicts_channel_from_full_shared_queue() {
+    use meshcore::mcrs::SUB_SYNC_PEER_DATA;
+
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    exchange_adverts(&mut air, &mut a, &mut b);
+    b.app.connected = false;
+
+    for i in 0..OFFLINE_QUEUE_SIZE {
+        let mut f = vec![CMD_SEND_CHANNEL_TXT_MSG, TXT_TYPE_PLAIN, 0];
+        f.extend_from_slice(&(T0 + 1 + i as u32).to_le_bytes());
+        f.extend_from_slice(format!("chan-{i}").as_bytes());
+        assert_eq!(cmd(&mut a, &f), vec![vec![RESP_CODE_OK]]);
+        air.run(&mut [&mut a, &mut b], 500);
+    }
+    assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE);
+    frames(&mut b);
+
+    let bk = pub_key(&b);
+    let (_, ack) = send_peer_data(&mut a, &bk, T0 + 500, b"peer");
+    air.run(&mut [&mut a, &mut b], 3000);
+
+    let confirmed = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED);
+    assert_eq!(confirmed.len(), 1, "peer data admitted and acknowledged");
+    assert_eq!(u32::from_le_bytes(confirmed[0][1..5].try_into().unwrap()), ack);
+    assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE - 1);
+    assert_eq!(b.app.queued_peer_data(), 1);
+    assert!(only(&frames(&mut b), PUSH_CODE_MCRS).is_empty(), "offline app gets no push notification");
+
+    b.app.connected = true;
+    let msgs = sync_messages(&mut b);
+    assert_eq!(msgs.len(), OFFLINE_QUEUE_SIZE - 1);
+    assert_eq!(&msgs[0][11..], b"Alice: chan-1", "oldest channel was evicted");
+    assert_eq!(&msgs[msgs.len() - 1][11..], b"Alice: chan-255");
+    let synced = cmd(&mut b, &[CMD_MCRS, SUB_SYNC_PEER_DATA]);
+    assert_eq!(synced[0][0], RESP_CODE_MCRS);
+    assert_eq!(synced[0][1], SUB_SYNC_PEER_DATA);
+    assert_eq!(&synced[0][17..], b"peer");
+    assert_eq!(b.app.queued_peer_data(), 0);
+}
+
+#[test]
+fn peer_data_admission_preserves_direct_text_and_drops_oldest_channel() {
+    use meshcore::mcrs::SUB_SYNC_PEER_DATA;
+
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    exchange_adverts(&mut air, &mut a, &mut b);
+    b.app.connected = false;
+
+    let direct = txt_msg(&pub_key(&b), "keep me");
+    cmd(&mut a, &direct);
+    air.run(&mut [&mut a, &mut b], 3000);
+    assert_eq!(b.app.queued_messages(), 1);
+
+    for i in 0..OFFLINE_QUEUE_SIZE - 1 {
+        let mut f = vec![CMD_SEND_CHANNEL_TXT_MSG, TXT_TYPE_PLAIN, 0];
+        f.extend_from_slice(&(T0 + 100 + i as u32).to_le_bytes());
+        f.extend_from_slice(format!("chan-{i}").as_bytes());
+        assert_eq!(cmd(&mut a, &f), vec![vec![RESP_CODE_OK]]);
+        air.run(&mut [&mut a, &mut b], 500);
+    }
+    assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE);
+    frames(&mut b);
+
+    let (_, ack) = send_peer_data(&mut a, &pub_key(&b), T0 + 500, b"peer");
+    air.run(&mut [&mut a, &mut b], 3000);
+
+    let confirmed = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED);
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(u32::from_le_bytes(confirmed[0][1..5].try_into().unwrap()), ack);
+    assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE - 1);
+    assert_eq!(b.app.queued_peer_data(), 1);
+
+    b.app.connected = true;
+    let msgs = sync_messages(&mut b);
+    assert_eq!(msgs.len(), OFFLINE_QUEUE_SIZE - 1);
+    assert_eq!(msgs[0][0], RESP_CODE_CONTACT_MSG_RECV_V3);
+    assert_eq!(&msgs[0][16..], b"keep me", "plain direct text was preserved");
+    let channels: Vec<&Vec<u8>> = msgs.iter().filter(|f| f[0] == RESP_CODE_CHANNEL_MSG_RECV_V3).collect();
+    assert_eq!(channels.len(), OFFLINE_QUEUE_SIZE - 2);
+    assert_eq!(&channels[0][11..], b"Alice: chan-1", "oldest channel was evicted");
+    assert_eq!(&channels[channels.len() - 1][11..], b"Alice: chan-254");
+    let synced = cmd(&mut b, &[CMD_MCRS, SUB_SYNC_PEER_DATA]);
+    assert_eq!(&synced[0][17..], b"peer");
+}
+
+#[test]
+fn peer_data_admission_keeps_hard_64_bound_over_channels() {
+    use meshcore::mcrs::SUB_SYNC_PEER_DATA;
+
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    exchange_adverts(&mut air, &mut a, &mut b);
+    b.app.connected = false;
+
+    let bk = pub_key(&b);
+    for i in 0..PEER_DATA_QUEUE_SIZE {
+        send_peer_data(&mut a, &bk, T0 + 100 + i as u32, format!("peer-{i}").as_bytes());
+        air.run(&mut [&mut a, &mut b], 3000);
+    }
+    assert_eq!(b.app.queued_peer_data(), PEER_DATA_QUEUE_SIZE);
+    for i in 0..OFFLINE_QUEUE_SIZE - PEER_DATA_QUEUE_SIZE {
+        let mut f = vec![CMD_SEND_CHANNEL_TXT_MSG, TXT_TYPE_PLAIN, 0];
+        f.extend_from_slice(&(T0 + 500 + i as u32).to_le_bytes());
+        f.extend_from_slice(format!("chan-{i}").as_bytes());
+        assert_eq!(cmd(&mut a, &f), vec![vec![RESP_CODE_OK]]);
+        air.run(&mut [&mut a, &mut b], 500);
+    }
+    assert_eq!(b.app.queued_peer_data(), PEER_DATA_QUEUE_SIZE);
+    assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE - PEER_DATA_QUEUE_SIZE);
+    frames(&mut b);
+
+    let (_, ack) = send_peer_data(&mut a, &bk, T0 + 900, b"peer-64");
+    air.run(&mut [&mut a, &mut b], 3000);
+    let confirmed = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED);
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(u32::from_le_bytes(confirmed[0][1..5].try_into().unwrap()), ack);
+    assert_eq!(b.app.queued_peer_data(), PEER_DATA_QUEUE_SIZE, "hard 64 peer bound held");
+    assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE - PEER_DATA_QUEUE_SIZE, "full queue kept its channels");
+
+    b.app.connected = true;
+    let first = cmd(&mut b, &[CMD_MCRS, SUB_SYNC_PEER_DATA]);
+    assert_eq!(&first[0][17..], b"peer-1", "oldest peer was evicted");
+    let mut last = first;
+    loop {
+        let f = cmd(&mut b, &[CMD_MCRS, SUB_SYNC_PEER_DATA]);
+        if f[0].len() <= 2 {
+            break;
+        }
+        last = f;
+    }
+    assert_eq!(&last[0][17..], b"peer-64");
+    assert_eq!(b.app.queued_peer_data(), 0);
+    let msgs = sync_messages(&mut b);
+    assert_eq!(msgs.len(), OFFLINE_QUEUE_SIZE - PEER_DATA_QUEUE_SIZE);
+    assert_eq!(&msgs[0][11..], b"Alice: chan-0");
+    assert_eq!(&msgs[msgs.len() - 1][11..], b"Alice: chan-191");
+}
+
+#[test]
+fn peer_data_admission_under_limits_preserves_existing_queue() {
+    use meshcore::mcrs::SUB_SYNC_PEER_DATA;
+
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    exchange_adverts(&mut air, &mut a, &mut b);
+    b.app.connected = false;
+
+    let mut channel = vec![CMD_SEND_CHANNEL_TXT_MSG, TXT_TYPE_PLAIN, 0];
+    channel.extend_from_slice(&(T0 + 1).to_le_bytes());
+    channel.extend_from_slice(b"chan");
+    assert_eq!(cmd(&mut a, &channel), vec![vec![RESP_CODE_OK]]);
+    air.run(&mut [&mut a, &mut b], 3000);
+    cmd(&mut a, &txt_msg(&pub_key(&b), "direct"));
+    air.run(&mut [&mut a, &mut b], 3000);
+    assert_eq!(b.app.queued_messages(), 2);
+
+    let (_, ack) = send_peer_data(&mut a, &pub_key(&b), T0 + 500, b"peer");
+    air.run(&mut [&mut a, &mut b], 3000);
+    let confirmed = only(&frames(&mut a), PUSH_CODE_SEND_CONFIRMED);
+    assert_eq!(confirmed.len(), 1);
+    assert_eq!(u32::from_le_bytes(confirmed[0][1..5].try_into().unwrap()), ack);
+    assert_eq!(b.app.queued_messages(), 2, "neither queued message was evicted");
+    assert_eq!(b.app.queued_peer_data(), 1);
+
+    b.app.connected = true;
+    let msgs = sync_messages(&mut b);
+    assert_eq!(msgs.len(), 2);
+    assert!(msgs
+        .iter()
+        .any(|f| f[0] == RESP_CODE_CHANNEL_MSG_RECV_V3 && &f[11..] == &b"Alice: chan"[..]));
+    assert!(msgs
+        .iter()
+        .any(|f| f[0] == RESP_CODE_CONTACT_MSG_RECV_V3 && &f[16..] == &b"direct"[..]));
+    let synced = cmd(&mut b, &[CMD_MCRS, SUB_SYNC_PEER_DATA]);
+    assert_eq!(&synced[0][17..], b"peer");
 }
 
 #[test]
