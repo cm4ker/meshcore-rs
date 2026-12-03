@@ -1793,6 +1793,7 @@ dependencies = [
  "meshcore-ble",
  "meshcore-fw-core",
  "meshcore-ui",
+ "miniz_oxide",
  "nrf-mpsl",
  "nrf-sdc",
  "sha2",

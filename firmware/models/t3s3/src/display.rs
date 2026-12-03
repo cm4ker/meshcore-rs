@@ -140,8 +140,17 @@ impl<'d> Oled<'d> {
         }
     }
 
-    /// Draw `v`; `false` if the frame could not be sent (too many lost transfers).
-    pub fn show(&mut self, v: &View) -> bool {
+    /// Draw a repeater `v`; `false` if the frame could not be sent (too many lost transfers).
+    pub fn show_repeater(&mut self, v: &View) -> bool {
+        self.show_with(v, |v, d| Class::Mono128x64.render_repeater_net(v, d))
+    }
+
+    /// Draw a companion `v`; `false` if the frame could not be sent (too many lost transfers).
+    pub fn show_companion(&mut self, v: &View) -> bool {
+        self.show_with(v, |v, d| Class::Mono128x64.render_companion(v, d))
+    }
+
+    fn show_with(&mut self, v: &View, draw: fn(&View, &mut Display<'d>)) -> bool {
         if !self.on {
             return true;
         }
@@ -149,7 +158,7 @@ impl<'d> Oled<'d> {
             return false;
         }
         self.display.clear_buffer();
-        Class::Mono128x64.render(v, &mut self.display);
+        draw(v, &mut self.display);
         self.set_strict(false);
         let ok = self.display.flush().is_ok();
         self.needs_init = !ok;

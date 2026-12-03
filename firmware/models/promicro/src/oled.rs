@@ -156,10 +156,20 @@ impl Oled {
     }
 }
 
+pub type DrawFn = fn(&View, &mut Frame);
+
+pub fn draw_repeater(v: &View, f: &mut Frame) {
+    Class::Mono128x64.render_repeater(v, f);
+}
+
+pub fn draw_companion(v: &View, f: &mut Frame) {
+    Class::Mono128x64.render_companion(v, f);
+}
+
 /// Draws the pages to the panel; without a panel it takes the pages and drops them, so the rest of
 /// the firmware needs no second path.
 #[embassy_executor::task]
-pub async fn task(oled: Option<Oled>) {
+pub async fn task(oled: Option<Oled>, draw: DrawFn) {
     let Some(mut oled) = oled else {
         loop {
             SCREEN.wait().await;
@@ -176,7 +186,7 @@ pub async fn task(oled: Option<Oled>) {
             continue;
         }
         let mut frame = Frame::blank();
-        Class::Mono128x64.render(&view, &mut frame);
+        draw(&view, &mut frame);
         if shown.as_ref().is_none_or(|(_, f)| *f != frame) {
             oled.show(&frame).await;
         }

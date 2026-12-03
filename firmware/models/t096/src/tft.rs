@@ -169,7 +169,7 @@ pub async fn task(mut tft: Tft) {
         }
 
         let mut frame = Frame([0; WIDTH * HEIGHT / 8]);
-        Class::Mono128x64.render(&view, &mut frame);
+        Class::Mono128x64.render_companion(&view, &mut frame);
         if shown.is_none() {
             tft.init().await;
         }

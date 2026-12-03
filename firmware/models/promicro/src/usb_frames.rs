@@ -116,6 +116,22 @@ pub fn boot_log() -> String {
     BOOT_LOG.lock(|b| String::from_utf8_lossy(&b.borrow()).into_owned())
 }
 
+/// Record a diagnostic line directly into the boot log ring and USB stream (used for crash
+/// summaries that must survive `log/release_max_level_off`).
+pub fn record_line(line: &str) {
+    BOOT_LOG.lock(|b| {
+        let mut b = b.borrow_mut();
+        b.extend_from_slice(line.as_bytes());
+        let over = b.len().saturating_sub(BOOT_LOG_MAX);
+        if over > 0 {
+            b.drain(..over);
+        }
+    });
+    if USB_LOG_ON.load(Ordering::Relaxed) {
+        let _ = USB_TEXT.try_send(Vec::from(line.as_bytes()));
+    }
+}
+
 impl log::Log for UsbLogger {
     fn enabled(&self, _: &log::Metadata) -> bool {
         true
@@ -124,17 +140,7 @@ impl log::Log for UsbLogger {
     fn log(&self, record: &log::Record) {
         let mut line = String::new();
         let _ = write!(line, "{} - {}\r\n", record.level(), record.args());
-        BOOT_LOG.lock(|b| {
-            let mut b = b.borrow_mut();
-            b.extend_from_slice(line.as_bytes());
-            let over = b.len().saturating_sub(BOOT_LOG_MAX);
-            if over > 0 {
-                b.drain(..over);
-            }
-        });
-        if USB_LOG_ON.load(Ordering::Relaxed) {
-            let _ = USB_TEXT.try_send(line.into_bytes());
-        }
+        record_line(&line);
     }
 
     fn flush(&self) {}

@@ -3,8 +3,17 @@ include = ["esp-config.toml"]
 
 [target.riscv32imac-unknown-none-elf]
 runner = "espflash flash --monitor --chip esp32c6"
-# rustflags: those of every board, in ../../../.cargo/config.toml. No frame pointers: a panic
-# prints its message and place, not a backtrace, for 19 KB less code
+# merged with ../../../.cargo/config.toml (`sha2_backend_soft="compact"`).
+rustflags = [
+    "-Z", "location-detail=none",
+    "-Z", "fmt-debug=none",
+    "-C", "panic=immediate-abort",
+    "-Z", "unstable-options",
+]
 
 [build]
 target = "riscv32imac-unknown-none-elf"
+
+[unstable]
+build-std = ["core", "alloc"]
+build-std-features = ["optimize_for_size"]

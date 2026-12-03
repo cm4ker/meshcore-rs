@@ -174,9 +174,19 @@ impl Epaper {
     }
 }
 
-fn render(v: &View) -> Frame {
+pub type DrawFn = fn(&View, &mut Frame);
+
+pub fn draw_repeater(v: &View, f: &mut Frame) {
+    Class::EpaperSquare.render_repeater(v, f);
+}
+
+pub fn draw_companion(v: &View, f: &mut Frame) {
+    Class::EpaperSquare.render_companion(v, f);
+}
+
+fn render(v: &View, draw: DrawFn) -> Frame {
     let mut f = Frame::blank();
-    Class::EpaperSquare.render(v, &mut f);
+    draw(v, &mut f);
     f
 }
 
@@ -185,7 +195,7 @@ fn now_ms() -> u64 {
 }
 
 #[embassy_executor::task]
-pub async fn task(mut epd: Epaper) {
+pub async fn task(mut epd: Epaper, draw: DrawFn) {
     epd.init().await;
     let mut policy = Policy::default();
     loop {
@@ -196,7 +206,7 @@ pub async fn task(mut epd: Epaper) {
         let Some(mut view) = next else {
             // nothing changed for a while: restore the contrast the partial refreshes wore off
             if let Some(v) = policy.shown() {
-                epd.show(&render(v), true).await;
+                epd.show(&render(v, draw), true).await;
             }
             policy.cleaned(now_ms());
             continue;
@@ -216,7 +226,7 @@ pub async fn task(mut epd: Epaper) {
         }
         let off = matches!(view.body, Body::Off { .. });
         let full = policy.full(&view);
-        epd.show(&render(&view), full).await;
+        epd.show(&render(&view, draw), full).await;
         policy.drawn(view, full, now_ms());
         if off {
             epd.sleep().await;

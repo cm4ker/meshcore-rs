@@ -54,7 +54,9 @@ static_cell = "2.1.1"
 embedded-graphics = "0.8"
 # the shared I2C bus and its devices (the SSD1306 driver is written against this)
 embedded-hal-async = "1.0"
-log = "0.4.27"
+# release_max_level_off compiles out async log call sites and format strings in release (~7.5 KiB);
+# interactive USB CLI and crash reports (`last reset: ...`) write directly to the console.
+log = { version = "0.4.27", features = ["release_max_level_off"] }
 heapless = "0.9"
 embedded-storage = "0.3"
 # deltas applied in place (src/ota.rs)

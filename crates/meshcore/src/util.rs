@@ -188,6 +188,22 @@ fn pack_f64(q: u128, sticky: bool, exp2_lsb: i32) -> f64 {
     f64::from_bits(((biased as u64) << 52) | (sig & ((1u64 << 52) - 1)))
 }
 
+/// Divide a `u128` by 10 using 32-bit arithmetic so 32-bit targets (Xtensa) do not pull in
+/// `compiler_builtins::int::specialized_div_rem::u128_div_rem` (~2.2 KiB).
+fn div10_u128(v: u128) -> (u128, u32) {
+    let mut q = 0u128;
+    let mut rem = 0u32;
+    let mut i = 8u32;
+    while i > 0 {
+        i -= 1;
+        let shift = i * 16;
+        let cur = (rem << 16) | (((v >> shift) as u16) as u32);
+        q |= ((cur / 10) as u128) << shift;
+        rem = cur % 10;
+    }
+    (q, rem)
+}
+
 fn scale_pow10(mantissa: u64, mut exp10: i32) -> f64 {
     if mantissa == 0 {
         return 0.0;
@@ -213,9 +229,9 @@ fn scale_pow10(mantissa: u64, mut exp10: i32) -> f64 {
             val <<= free;
             exp2 -= free as i32;
         }
-        let rem = val % 10;
+        let (q, rem) = div10_u128(val);
         sticky |= rem != 0;
-        val /= 10;
+        val = q;
         exp10 += 1;
         if exp2 < -1200 {
             return 0.0;
@@ -663,5 +679,8 @@ mod tests {
         assert_eq!(i32_div_10n(-37_618_423, 6), -37.618423);
         assert_eq!(f64_mul_10n_i32(37.6175, 6), 37_617_500);
         assert_eq!(f64_mul_10n_i32(-37.6175, 6), -37_617_500);
+        for v in [0u128, 9, 10, 11, 123_456_789_012_345_678_901_234_567_890, u128::MAX - 1, u128::MAX] {
+            assert_eq!(div10_u128(v), (v / 10, (v % 10) as u32), "div10_u128({v})");
+        }
     }
 }

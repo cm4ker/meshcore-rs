@@ -169,7 +169,7 @@ async fn app(spawner: Spawner) {
     println!();
     println!("MeshCore repeater (Rust) {} {} for T-Echo", meshcore::FIRMWARE_VERSION, meshcore::release::build_label(BUILD_DATE));
     if let Some(crash) = diag::take_crash() {
-        warn!("last reset: {crash}");
+        println!("WARN - last reset: {crash}");
     }
 
     // ---- power: peripherals, TCXO; the GPS off and in reset until `gps on`
@@ -264,7 +264,7 @@ async fn app(spawner: Spawner) {
         reset: Output::new(p.P0_02, Level::High, OutputDrive::Standard),
         busy: Input::new(p.P0_03, Pull::None),
     };
-    spawner.spawn(epaper::task(epd).unwrap());
+    spawner.spawn(epaper::task(epd, epaper::draw_repeater).unwrap());
 
     let parts = Parts {
         radio,

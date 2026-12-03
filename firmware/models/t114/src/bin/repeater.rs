@@ -85,7 +85,7 @@ async fn app(spawner: Spawner) {
         irq.set_priority(Priority::P3);
     }
     let (parts, screen, gps) = t114::board_parts!(p, Irqs);
-    spawner.spawn(tft::task(screen).unwrap());
+    spawner.spawn(tft::task(screen, tft::draw_repeater).unwrap());
     spawner.spawn(gps::task(gps).unwrap());
     let chip = Chip {
         usb: Driver::new(p.USBD, Irqs, promicro::sd::HfclkVbusDetect(HardwareVbusDetect::new(Irqs))),

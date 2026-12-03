@@ -139,8 +139,18 @@ impl Tft {
     }
 }
 
+pub type DrawFn = fn(&View, &mut Frame);
+
+pub fn draw_repeater(v: &View, f: &mut Frame) {
+    Class::Tft240x135.render_repeater(v, f);
+}
+
+pub fn draw_companion(v: &View, f: &mut Frame) {
+    Class::Tft240x135.render_companion(v, f);
+}
+
 #[embassy_executor::task]
-pub async fn task(mut tft: Tft) {
+pub async fn task(mut tft: Tft, draw: DrawFn) {
     tft.off();
     let mut shown: Option<(View, Frame)> = None;
     let mut on = false;
@@ -157,7 +167,7 @@ pub async fn task(mut tft: Tft) {
             continue;
         }
         let mut frame = Frame::blank();
-        Class::Tft240x135.render(&view, &mut frame);
+        draw(&view, &mut frame);
         if !on {
             tft.init().await;
         }

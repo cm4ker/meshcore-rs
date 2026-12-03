@@ -91,7 +91,7 @@ async fn app(spawner: Spawner) {
     // is on the board's tone pin
     let screen = promicro::oled::Oled::probe(parts.i2c).await;
     let has_screen = screen.is_some();
-    spawner.spawn(promicro::oled::task(screen).unwrap());
+    spawner.spawn(promicro::oled::task(screen, promicro::oled::draw_companion).unwrap());
     spawner.spawn(promicro::buzzer::task(promicro::buzzer::new(p.PWM0, p.P1_06)).unwrap());
     let chip = Chip { usbd: p.USBD, irqs: Irqs, wdt: p.WDT, nvmc: p.NVMC, rng: p.RNG, temp: Temp::new(p.TEMP, Irqs) };
     companion_app::run(spawner, chip, parts, &SPEC, |b| ProMicro {

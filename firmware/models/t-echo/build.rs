@@ -43,7 +43,11 @@ fn build_installer(out: &Path) {
     let (start, image) = flat_image(&elf);
     assert_eq!(start, 0xED000, "the installer must start at 0xED000 (src/ota.rs)");
     assert!(image.len() <= 0xF4000 - 0xED000, "the installer does not fit below the bootloader");
-    std::fs::write(out.join("installer.bin"), image).unwrap();
+    let compressed = miniz_oxide::deflate::compress_to_vec(&image, 10);
+    let mut out_bytes = Vec::with_capacity(2 + compressed.len());
+    out_bytes.extend_from_slice(&(image.len() as u16).to_le_bytes());
+    out_bytes.extend_from_slice(&compressed);
+    std::fs::write(out.join("installer.bin.deflate"), out_bytes).unwrap();
 }
 
 /// The loadable segments of a little-endian ELF32 as one image from the lowest address, gaps

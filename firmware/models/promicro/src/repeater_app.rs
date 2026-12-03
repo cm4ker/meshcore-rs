@@ -283,7 +283,7 @@ pub async fn run(spawner: Spawner, chip: Chip, parts: Parts, spec: &'static Spec
     println!();
     println!("MeshCore repeater (Rust) {} {} for {}", meshcore::FIRMWARE_VERSION, meshcore::release::build_label(spec.build_date), spec.name);
     if let Some(crash) = console::take_crash() {
-        warn!("last reset: {crash}");
+        println!("WARN - last reset: {crash}");
     }
 
     // ---- persistent state

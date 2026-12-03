@@ -225,7 +225,7 @@ pub async fn run(spawner: Spawner, build_epoch: &str, build_date: &'static str) 
     }
 
     let battery = Battery::new(p.ADC2, p.GPIO20, p.GPIO19);
-    epaper::start(spawner, p.SPI3, p.GPIO3, p.GPIO2, p.GPIO4, p.GPIO5, p.GPIO6, p.GPIO7);
+    epaper::start(spawner, p.SPI3, p.GPIO3, p.GPIO2, p.GPIO4, p.GPIO5, p.GPIO6, p.GPIO7, epaper::draw_repeater);
     let button = Input::new(p.GPIO0, InputConfig::default().with_pull(Pull::Up));
     let sleeper = Sleeper::new(p.LPWR);
 

@@ -108,7 +108,7 @@ async fn app(spawner: Spawner) {
     // is on the board's tone pin
     let screen = oled::Oled::probe(parts.i2c).await;
     let has_screen = screen.is_some();
-    spawner.spawn(oled::task(screen).unwrap());
+    spawner.spawn(oled::task(screen, oled::draw_repeater).unwrap());
     spawner.spawn(buzzer::task(buzzer::new(p.PWM0, p.P1_06)).unwrap());
     let chip = Chip {
         usb: Driver::new(p.USBD, Irqs, sd::HfclkVbusDetect(HardwareVbusDetect::new(Irqs))),

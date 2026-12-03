@@ -155,12 +155,22 @@ pub struct Epaper<'d> {
     busy: Input<'d>,
 }
 
+pub type DrawFn = fn(&View, &mut Frame);
+
+pub fn draw_repeater(v: &View, f: &mut Frame) {
+    Class::EpaperWide.render_repeater_net(v, f);
+}
+
+pub fn draw_companion(v: &View, f: &mut Frame) {
+    Class::EpaperWide.render_companion(v, f);
+}
+
 /// The screen on its pins (SCK 3, data 2, CS 4, DC 5, RST 6, BUSY 7), drawn by its own task from
 /// what [`SCREEN`] is given.
 #[allow(clippy::too_many_arguments)]
 pub fn start(
     spawner: Spawner, spi: SPI3<'static>, sck: GPIO3<'static>, data: GPIO2<'static>, cs: GPIO4<'static>,
-    dc: GPIO5<'static>, reset: GPIO6<'static>, busy: GPIO7<'static>,
+    dc: GPIO5<'static>, reset: GPIO6<'static>, busy: GPIO7<'static>, draw: DrawFn,
 ) {
     let spi = Spi::new(spi, SpiConfig::default().with_frequency(Rate::from_mhz(4)).with_mode(SpiMode::_0))
         .unwrap()
@@ -173,7 +183,7 @@ pub fn start(
         reset: Output::new(reset, Level::High, OutputConfig::default()),
         busy: Input::new(busy, InputConfig::default().with_pull(Pull::None)),
     };
-    spawner.spawn(task(io).unwrap());
+    spawner.spawn(task(io, draw).unwrap());
 }
 
 struct Driver<'d> {
@@ -347,9 +357,9 @@ impl<'d> Driver<'d> {
     }
 }
 
-fn render(v: &View) -> Frame {
+fn render(v: &View, draw: DrawFn) -> Frame {
     let mut f = Frame::blank();
-    Class::EpaperWide.render(v, &mut f);
+    draw(v, &mut f);
     f
 }
 
@@ -358,7 +368,7 @@ fn now_ms() -> u64 {
 }
 
 #[embassy_executor::task]
-async fn task(mut io: Epaper<'static>) {
+async fn task(mut io: Epaper<'static>, draw: DrawFn) {
     let panel = io.detect().await;
     log::info!("e-paper: {panel:?}");
     let mut epd = Driver { io, panel, mode: None };
@@ -371,7 +381,7 @@ async fn task(mut io: Epaper<'static>) {
         let Some(mut view) = next else {
             // nothing changed for a while: restore the contrast the fast refreshes wore off
             if let Some(v) = policy.shown() {
-                epd.show(&render(v), true).await;
+                epd.show(&render(v, draw), true).await;
             }
             policy.cleaned(now_ms());
             continue;
@@ -391,7 +401,7 @@ async fn task(mut io: Epaper<'static>) {
         }
         let off = matches!(view.body, Body::Off { .. });
         let full = policy.full(&view);
-        epd.show(&render(&view), full).await;
+        epd.show(&render(&view, draw), full).await;
         policy.drawn(view, full, now_ms());
         if off {
             OFF_DRAWN.signal(());

@@ -152,7 +152,7 @@ impl<V: Variant> Board for Heltec<'_, V> {
             return;
         };
         o.set_on(true);
-        if o.show(v) {
+        if o.show_companion(v) {
             self.oled_failures = 0;
             self.screen.drawn(v.clone(), now);
         } else {

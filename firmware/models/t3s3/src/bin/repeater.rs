@@ -144,7 +144,7 @@ impl RepeaterBoard for T3S3<'_> {
     }
 
     fn screen_show(&mut self, view: &View) -> bool {
-        self.oled.as_mut().is_none_or(|o| o.show(view))
+        self.oled.as_mut().is_none_or(|o| o.show_repeater(view))
     }
 
     fn screen_bus_errors(&self) -> u32 {

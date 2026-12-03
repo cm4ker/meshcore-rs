@@ -26,7 +26,7 @@ struct Frame([u8; ROW_BYTES * WIDTH]);
 impl Frame {
     fn render(view: &View) -> Self {
         let mut frame = Self([0xFF; ROW_BYTES * WIDTH]);
-        Class::EpaperWide.render(view, &mut frame);
+        Class::EpaperWide.render_companion(view, &mut frame);
         frame
     }
 }

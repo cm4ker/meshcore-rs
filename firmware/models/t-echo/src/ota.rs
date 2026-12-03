@@ -42,7 +42,8 @@ const BOOTLOADER_SETTINGS: u32 = 0xFF000;
 
 pub const MAX_TRIAL_BOOTS: u8 = 3;
 
-static INSTALLER_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/installer.bin"));
+static INSTALLER_DEFLATE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/installer.bin.deflate"));
+const _: () = assert!(INSTALLER_DEFLATE.len() >= 2);
 
 type QspiStore = Store<Qspi<'static>>;
 
@@ -380,12 +381,19 @@ pub fn clear_request(store: &SharedStore<Qspi<'static>>) {
 /// first page at it, reset. Interrupts stay off from here: this firmware is gone once its first
 /// page is (the installer has it at [`SAVED_FIRST`]).
 pub fn hand_over() -> ! {
+    // inflate while the heap and allocator are active, before stopping IRQs
+    let raw_len = u16::from_le_bytes([INSTALLER_DEFLATE[0], INSTALLER_DEFLATE[1]]) as usize;
+    let Some(installer) = meshcore::ota::inflate_raw(&INSTALLER_DEFLATE[2..], raw_len)
+        .filter(|b| b.len().next_multiple_of(4) <= (0xF4000 - INSTALLER) as usize)
+    else {
+        cortex_m::peripheral::SCB::sys_reset();
+    };
     cortex_m::interrupt::disable();
     let flash = |addr: u32| unsafe { core::ptr::read_volatile(addr as *const u32) };
-    let words = INSTALLER_BIN.len().div_ceil(4);
+    let words = installer.len().div_ceil(4);
     let word = |i: usize| {
         let mut w = [0xFFu8; 4];
-        let b = &INSTALLER_BIN[4 * i..(4 * i + 4).min(INSTALLER_BIN.len())];
+        let b = &installer[4 * i..(4 * i + 4).min(installer.len())];
         w[..b.len()].copy_from_slice(b);
         u32::from_le_bytes(w)
     };

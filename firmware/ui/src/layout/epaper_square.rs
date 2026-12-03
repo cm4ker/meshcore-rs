@@ -36,7 +36,7 @@ fn hint_centered<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, action: &s
     c.hold_pill_centered(&TEXT_BOLD, action, PILL_Y, PILL_H, 8, max_w);
 }
 
-fn bar<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View) {
+fn bar<D: DrawTarget<Color = BinaryColor>, const REPEATER: bool, const COMPANION: bool, const NET: bool>(c: C<'_, '_, D>, v: &View) {
     let w = c.w;
     let mut end = w - MARGIN;
     if let Some(ble) = v.bar.ble {
@@ -50,7 +50,7 @@ fn bar<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View) {
         end -= 4 + width(&SMALL, &batt);
     }
     let title_end = end - 3;
-    let title = fit(&TEXT_BOLD, &clean(title(v)), title_end - MARGIN);
+    let title = fit(&TEXT_BOLD, &clean(title::<REPEATER, COMPANION, NET>(v)), title_end - MARGIN);
     c.text(&TEXT_BOLD, &title, MARGIN, 4);
     c.line(Point::new(0, 25), Point::new(w - 1, 25));
     c.line(Point::new(0, 26), Point::new(w - 1, 26));
@@ -92,7 +92,9 @@ fn ota_body<D: DrawTarget<Color = BinaryColor>>(
     }
 }
 
-pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View) {
+pub(super) fn draw<D: DrawTarget<Color = BinaryColor>, const REPEATER: bool, const COMPANION: bool, const NET: bool>(
+    c: C<'_, '_, D>, v: &View,
+) {
     let (w, h) = (c.w, c.h);
     let full = w - 2 * MARGIN;
     if let Body::Off { name } = &v.body {
@@ -100,9 +102,9 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
         c.centered(&TEXT_BOLD, &fit(&TEXT_BOLD, &clean(name), full), 120);
         return;
     }
-    bar(c, v);
+    bar::<D, REPEATER, COMPANION, NET>(c, v);
     match &v.body {
-        Body::Home { unread, clock: Some(at), .. } => {
+        Body::Home { unread, clock: Some(at), .. } if COMPANION => {
             c.centered(&HUGE_DIGITS, &clock(*at), 60);
             let count = format!("{}", (*unread).min(999));
             let cw = width(&BIG_BOLD, &count);
@@ -111,12 +113,12 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
             c.envelope(x, 124, 22, 16, *unread > 0);
             c.text(&BIG_BOLD, &count, x + 30, 120);
         }
-        Body::Home { unread, .. } => {
+        Body::Home { unread, .. } if COMPANION => {
             c.envelope((w - 40) / 2, 54, 40, 28, *unread > 0);
             let digits = format!("{}", (*unread).min(999));
             c.centered(&HUGE_DIGITS, &digits, 98);
         }
-        Body::Messages(list) => {
+        Body::Messages(list) if COMPANION => {
             if list.is_empty() {
                 c.centered(&BIG, "Пусто", 86);
             }
@@ -129,7 +131,7 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
                 y = c.lines(&TEXT, &wrap(&TEXT, &clean(&m.text), full, 2), MARGIN, y + 21) + 8;
             }
         }
-        Body::Nearby(list) => {
+        Body::Nearby(list) if COMPANION => {
             if list.is_empty() {
                 c.centered(&BIG, "Пусто", 86);
             }
@@ -142,7 +144,7 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
                 y += ROW;
             }
         }
-        Body::Radio(r) => {
+        Body::Radio(r) if COMPANION => {
             let lines = [
                 format!("{} МГц  {} дБм", trim_float(r.freq_mhz, 3), r.tx_dbm),
                 format!("SF{}  BW {}  CR{}", r.sf, trim_float(r.bw_khz, 1), r.cr),
@@ -154,7 +156,7 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
             let lines: Vec<String> = lines.iter().map(|l| fit(&TEXT, l, full)).collect();
             c.lines(&TEXT, &lines, MARGIN, BODY_TOP + 4);
         }
-        Body::Bluetooth { state, name, pin } => {
+        Body::Bluetooth { state, name, pin } if COMPANION => {
             let (head, action) = match state {
                 BleState::Off => ("Выкл", "Вкл BLE"),
                 BleState::Waiting => ("Ожидание", "Выкл BLE"),
@@ -167,7 +169,7 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
             }
             hint(c, action);
         }
-        Body::Gps(g) => {
+        Body::Gps(g) if COMPANION => {
             match (g.on, g.fix) {
                 (false, _) => {
                     c.text(&BIG_BOLD, "Выкл", MARGIN, BODY_TOP + 4);
@@ -195,15 +197,16 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
             c.centered(&BIG_BOLD, if *flood { "На всю сеть" } else { "Локальный" }, 108);
             hint_centered(c, "Отправить");
         }
-        Body::PowerOff => {
+        Body::PowerOff if COMPANION => {
             c.power_icon(w / 2, 72, 24);
             c.centered(&BIG_BOLD, "Выключить", 112);
             hint_centered(c, "Выключить");
         }
         Body::Off { .. } => {}
-        Body::Repeater(p, health) => {
+        Body::Repeater(p, health) if REPEATER => {
             c.text(&BIG_BOLD, &format!("{} МГц", trim_float(p.freq_mhz, 3)), MARGIN, BODY_TOP + 2);
-            c.text(&TEXT, &format!("BW {}  SF{}  CR{}", trim_float(p.bw_khz, 1), p.sf, p.cr), MARGIN, BODY_TOP + 30);
+            let radio = format!("BW {} SF{} CR{}", trim_float(p.bw_khz, 1), p.sf, p.cr);
+            c.text(&TEXT, &fit(&TEXT, &radio, full), MARGIN, BODY_TOP + 30);
             c.text(&TEXT, &format!("{} дБм", p.tx_dbm), MARGIN, BODY_TOP + 52);
             c.line(Point::new(MARGIN, BODY_TOP + 78), Point::new(w - MARGIN, BODY_TOP + 78));
             let n = health.neighbours as u32;
@@ -217,7 +220,7 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
                 BODY_TOP + 84,
             );
         }
-        Body::Neighbours(list) => {
+        Body::Neighbours(list) if REPEATER => {
             if list.is_empty() {
                 c.centered(&BIG, "Пусто", 86);
             }
@@ -233,7 +236,7 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
                 c.text(&TEXT, &format!("+{}", list.len() - shown), MARGIN, y);
             }
         }
-        Body::Traffic(t) => rows(
+        Body::Traffic(t) if REPEATER => rows(
             c,
             &[
                 ("RX", format!("{}", t.rx)),
@@ -246,14 +249,14 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
             ],
             BODY_TOP + 2,
         ),
-        Body::Preset(p) => {
+        Body::Preset(p) if REPEATER => {
             c.text(&FREQ_DIGITS, &trim_float(p.freq_mhz, 3), MARGIN, BODY_TOP + 4);
             c.text(&TEXT, "МГц", MARGIN, BODY_TOP + 42);
             c.text(&BIG_BOLD, &format!("SF{}  CR{}", p.sf, p.cr), MARGIN, BODY_TOP + 64);
             c.text(&TEXT_BOLD, &format!("BW {} кГц", trim_float(p.bw_khz, 1)), MARGIN, BODY_TOP + 92);
             c.text(&TEXT, &format!("{} дБм", p.tx_dbm), MARGIN, BODY_TOP + 114);
         }
-        Body::Power(pw) => rows(
+        Body::Power(pw) if REPEATER => rows(
             c,
             &[
                 ("Батарея", volts(pw.batt_mv)),
@@ -262,9 +265,9 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
             ],
             BODY_TOP + 4,
         ),
-        Body::Network(n) => rows(c, &net_rows(n), BODY_TOP + 4),
-        Body::Pull(p) => ota_body(c, &p.state, &p.detail, p.progress, &p.version, p.hold),
-        Body::Update(u) => match &u.window {
+        Body::Network(n) if NET => rows(c, &net_rows(n), BODY_TOP + 4),
+        Body::Pull(p) if COMPANION => ota_body(c, &p.state, &p.detail, p.progress, &p.version, p.hold),
+        Body::Update(u) if REPEATER => match &u.window {
             None => ota_body(c, &u.state, &u.detail, u.progress, &u.version, Some("Окно BLE")),
             Some(o) => {
                 c.centered(&SMALL, "BLE PIN", BODY_TOP + 2);
@@ -277,15 +280,16 @@ pub(super) fn draw<D: DrawTarget<Color = BinaryColor>>(c: C<'_, '_, D>, v: &View
                 }
             }
         },
+        _ => {}
     }
     c.dots(v.page_idx, v.pages, h - 8, 14, 9, 6);
-    if v.pin.is_some() || v.alert.is_some() {
+    if (COMPANION && v.pin.is_some()) || v.alert.is_some() {
         c.rect(0, 27, w as u32, (h - 27) as u32, Some(PAPER));
     }
-    if let Some(pin) = v.pin {
+    if let Some(pin) = v.pin.filter(|_| COMPANION) {
         c.overlay(&[("BLE PIN".into(), &TEXT), (format!("{pin:06}"), &HUGE_DIGITS)], 4, 3, 9);
     } else if let Some(a) = v.alert {
-        let lines: Vec<(String, &Font)> = wrap(&BIG_BOLD, alert_text(a), w - 24, 3).into_iter().map(|l| (l, &BIG_BOLD)).collect();
+        let lines: Vec<(String, &Font)> = wrap(&BIG_BOLD, alert_text::<COMPANION>(a), w - 24, 3).into_iter().map(|l| (l, &BIG_BOLD)).collect();
         c.overlay(&lines, 4, 3, 9);
     }
 }

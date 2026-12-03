@@ -88,6 +88,7 @@ pub fn wrap(font: &Font, text: &str, max: i32, max_lines: usize) -> Vec<String> 
 }
 
 /// Where texts and icons landed, layer by layer (a box over the page starts a new one).
+#[cfg(any(test, feature = "samples"))]
 #[derive(Default)]
 pub struct Recorder {
     layer: Vec<(Rectangle, String)>,
@@ -95,6 +96,7 @@ pub struct Recorder {
     pub collisions: Vec<String>,
 }
 
+#[cfg(any(test, feature = "samples"))]
 impl Recorder {
     fn add(&mut self, r: Rectangle, what: String) {
         for (other, name) in &self.layer {
@@ -110,22 +112,40 @@ pub struct Canvas<'a, D> {
     pub d: &'a mut D,
     pub w: i32,
     pub h: i32,
+    #[cfg(any(test, feature = "samples"))]
     rec: Option<&'a mut Recorder>,
 }
 
 impl<'a, D: DrawTarget<Color = BinaryColor>> Canvas<'a, D> {
-    pub fn new(d: &'a mut D, w: i32, h: i32, rec: Option<&'a mut Recorder>) -> Self {
+    pub fn new(d: &'a mut D, w: i32, h: i32) -> Self {
+        Self {
+            d,
+            w,
+            h,
+            #[cfg(any(test, feature = "samples"))]
+            rec: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "samples"))]
+    pub fn new_recorded(d: &'a mut D, w: i32, h: i32, rec: Option<&'a mut Recorder>) -> Self {
         Self { d, w, h, rec }
     }
 
+    #[cfg(any(test, feature = "samples"))]
     fn mark(&mut self, r: Rectangle, what: &str) {
         if let Some(rec) = self.rec.as_mut() {
             rec.add(r, what.into());
         }
     }
 
+    #[cfg(not(any(test, feature = "samples")))]
+    #[inline(always)]
+    fn mark(&mut self, _: Rectangle, _: &str) {}
+
     /// What follows is drawn over the page (a box): it may cover what is under it.
     pub fn layer(&mut self) {
+        #[cfg(any(test, feature = "samples"))]
         if let Some(rec) = self.rec.as_mut() {
             rec.layer.clear();
         }
@@ -133,6 +153,7 @@ impl<'a, D: DrawTarget<Color = BinaryColor>> Canvas<'a, D> {
 
     pub fn draw(&mut self, font: &Font, s: &str, x: i32, y: i32, align: HorizontalAlignment, color: BinaryColor) {
         let t = cp1251(s);
+        #[cfg(any(test, feature = "samples"))]
         if self.rec.is_some()
             && let Ok(Some(bb)) = font.r.get_rendered_dimensions_aligned(t.as_str(), Point::new(x, y), VerticalPosition::Top, align)
         {

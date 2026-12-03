@@ -200,7 +200,7 @@ async fn app(spawner: Spawner) {
     Timer::after_millis(1500).await; // time for the host to open the port
     info!("MeshCore companion (Rust) {} {} for T-Echo", meshcore::FIRMWARE_VERSION, meshcore::release::build_label(BUILD_DATE));
     if let Some(crash) = diag::take_crash() {
-        warn!("last reset: {crash}");
+        let _ = diag::USB_TEXT.try_send(alloc::format!("WARN - last reset: {crash}\r\n").into_bytes());
     }
 
     // ---- power: peripherals, TCXO; the GPS off and in reset until the companion wants it
@@ -291,7 +291,7 @@ async fn app(spawner: Spawner) {
         reset: Output::new(p.P0_02, Level::High, OutputDrive::Standard),
         busy: Input::new(p.P0_03, Pull::None),
     };
-    spawner.spawn(epaper::task(epd).unwrap());
+    spawner.spawn(epaper::task(epd, epaper::draw_companion).unwrap());
 
     busy_led.set_high();
     stage_led(GREEN, false);

@@ -125,7 +125,7 @@ where
     Timer::after_millis(1500).await; // time for the host to open the port
     info!("MeshCore companion (Rust) {} {} for {}", meshcore::FIRMWARE_VERSION, meshcore::release::build_label(spec.build_date), spec.name);
     if let Some(crash) = last_crash {
-        warn!("last reset: {crash}");
+        usb_frames::record_line(&alloc::format!("WARN - last reset: {crash}\r\n"));
     }
     if let Err(e) = softdevice {
         warn!("no SoftDevice ({e:#x}): no BLE");

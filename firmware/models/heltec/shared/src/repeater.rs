@@ -160,7 +160,7 @@ impl<V: Variant> RepeaterBoard for Heltec<'_, V> {
     }
 
     fn screen_show(&mut self, view: &View) -> bool {
-        self.oled.as_mut().map_or(true, |o| o.show(view))
+        self.oled.as_mut().map_or(true, |o| o.show_repeater(view))
     }
 
     fn screen_bus_errors(&self) -> u32 {

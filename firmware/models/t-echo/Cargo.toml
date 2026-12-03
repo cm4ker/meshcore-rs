@@ -37,7 +37,9 @@ embassy-futures = "0.1.2"
 embassy-sync = "0.8.0"
 embedded-alloc = "0.6"
 static_cell = "2.1.1"
-log = "0.4.27"
+# release_max_level_off compiles out async log call sites and format strings in release (~7.5 KiB);
+# interactive USB CLI and crash reports (`last reset: ...`) write directly to the console.
+log = { version = "0.4.27", features = ["release_max_level_off"] }
 heapless = "0.9"
 embedded-graphics = "0.8"
 embedded-storage = "0.3"
@@ -52,6 +54,9 @@ meshcore-ble = { version = "0.1.0", path = "../../ble" }
 trouble-host = { version = "0.8.0", default-features = false, features = ["peripheral", "gatt", "derive", "security", "default-packet-pool-mtu-255", "log"], optional = true }
 nrf-sdc = { version = "0.4.0", default-features = false, features = ["nrf52840", "peripheral"] }
 nrf-mpsl = { version = "0.4.0", default-features = false, features = ["critical-section-impl"] }
+
+[build-dependencies]
+miniz_oxide = "0.9.1"
 
 [profile.dev]
 opt-level = "s"
