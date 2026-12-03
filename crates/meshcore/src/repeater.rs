@@ -948,7 +948,9 @@ impl Repeater {
                 let code = key.transport_code(&pkt);
                 ctx.send_flood_scoped(pkt, [code, 0], delay_ms, phs);
             }
-            None => ctx.send_flood(pkt, delay_ms, phs),
+            None => {
+                ctx.send_flood(pkt, delay_ms, phs);
+            }
         }
     }
 
@@ -1613,7 +1615,9 @@ impl MeshApp for Repeater {
                 }
             } else if let Some(resp) = ctx.create_datagram(PAYLOAD_TYPE_RESPONSE, &id, secret, &reply) {
                 match out {
-                    Some((len, path)) => ctx.send_direct(resp, len, &path, SERVER_RESPONSE_DELAY),
+                    Some((len, path)) => {
+                        ctx.send_direct(resp, len, &path, SERVER_RESPONSE_DELAY);
+                    }
                     None => self.send_flood_reply(ctx, resp, SERVER_RESPONSE_DELAY, phs),
                 }
             }
@@ -1643,7 +1647,9 @@ impl MeshApp for Repeater {
                 crypto::sha256(&mut ack, &[&data[..5 + text.len()], &id.pub_key]);
                 let pkt_ack = ctx.create_ack(&ack);
                 match &out {
-                    Some((len, path)) => ctx.send_direct(pkt_ack, *len, path, TXT_ACK_DELAY),
+                    Some((len, path)) => {
+                        ctx.send_direct(pkt_ack, *len, path, TXT_ACK_DELAY);
+                    }
                     None => self.send_flood_reply(ctx, pkt_ack, TXT_ACK_DELAY, phs),
                 }
             }
@@ -1666,7 +1672,9 @@ impl MeshApp for Repeater {
                 temp.extend_from_slice(&reply.as_bytes()[..reply.len().min(max_text)]);
                 if let Some(msg) = ctx.create_datagram(PAYLOAD_TYPE_TXT_MSG, &id, secret, &temp) {
                     match out {
-                        Some((len, path)) => ctx.send_direct(msg, len, &path, CLI_REPLY_DELAY_MILLIS),
+                        Some((len, path)) => {
+                            ctx.send_direct(msg, len, &path, CLI_REPLY_DELAY_MILLIS);
+                        }
                         None => self.send_flood_reply(ctx, msg, CLI_REPLY_DELAY_MILLIS, phs),
                     }
                 }

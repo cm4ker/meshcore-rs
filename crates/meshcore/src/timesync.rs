@@ -570,7 +570,7 @@ impl TimeSync {
         let pkt = ctx.create_anon_datagram(&id, &secret, &data).ok_or_else(|| String::from("request too long"))?;
         let hops = (path_len & 63) as usize;
         if hops == 0 {
-            ctx.send_zero_hop(pkt, 0);
+            let _ = ctx.send_zero_hop(pkt, 0);
         } else {
             let size = ((path_len >> 6) + 1) as usize;
             let mut out = [0u8; MAX_PATH_SIZE];
