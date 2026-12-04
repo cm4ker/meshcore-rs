@@ -43,6 +43,7 @@ use meshcore_ui::{
 
 use crate::ble::{self, BLE_CONNECTED, BLE_OUT, BONDS_CHANGED};
 use crate::frames::FRAMES_IN;
+use crate::mcu_temp::McuTemp;
 use crate::ota::{self, FlashTarget, SharedStore};
 use crate::storage::{Blob, CompBlob};
 use crate::{broker, clock_cell, espnow, fwstore, net, reset, timefetch, wifi_ota};
@@ -588,6 +589,8 @@ where
     // ---- battery (the board applies its own scale)
     let set_multiplier = (prefs.adc_multiplier > 0.0).then_some(prefs.adc_multiplier);
     let batt_mv = board.battery_mv(set_multiplier).await;
+    // the chip's own thermometer for telemetry, refreshed with the battery
+    let mut mcu_temp = McuTemp::new();
     reset::feed();
 
     // ---- mesh
@@ -607,7 +610,7 @@ where
     let board_info = BoardInfo {
         manufacturer: model.clone(),
         batt_mv,
-        mcu_temp_c: None,
+        mcu_temp_c: mcu_temp.read_c(),
         fem_lna_controllable: board.lna_controllable(),
         powersaving_supported: board.powersaving_supported(),
         bridge: board.bridge(),
@@ -1014,8 +1017,10 @@ where
         if now >= next_batt {
             next_batt = now + 60_000;
             mesh.app.board.batt_mv = board.battery_mv(mesh.app.adc_multiplier()).await;
+            mesh.app.board.mcu_temp_c = mcu_temp.read_c();
             if let Some(r) = room.as_mut() {
                 r.app.board.batt_mv = mesh.app.board.batt_mv;
+                r.app.board.mcu_temp_c = mesh.app.board.mcu_temp_c;
             }
         }
 
