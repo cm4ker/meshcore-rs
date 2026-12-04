@@ -3,6 +3,7 @@
 
 use meshcore::advert::{ADV_TYPE_CHAT, ADV_TYPE_REPEATER};
 use meshcore::companion::*;
+use meshcore::crypto;
 use meshcore::fwstate::FwState;
 use meshcore::identity::{Identity, LocalIdentity};
 use meshcore::mesh::{Mesh, MeshApp, MeshCtx};
@@ -143,6 +144,65 @@ fn sync_messages(m: &mut Mesh<Companion>) -> Vec<Vec<u8>> {
         out.push(f);
     }
     out
+}
+
+/// A zero-hop encrypted TXT_MSG from `from` to `to`, as it comes over the air.
+fn direct_text_frame(
+    from: &mut Mesh<Companion>, to: &[u8; 32], txt_type: u8, ts: u32, extra: &[u8], text: &str,
+) -> Vec<u8> {
+    let secret = from.ctx.self_id.calc_shared_secret(to).unwrap();
+    let mut data = ts.to_le_bytes().to_vec();
+    data.push(txt_type << 2);
+    data.extend_from_slice(extra);
+    data.extend_from_slice(text.as_bytes());
+    let mut pkt = from
+        .ctx
+        .create_datagram(PAYLOAD_TYPE_TXT_MSG, &Identity::new(*to), &secret, &data)
+        .unwrap();
+    pkt.set_route_type(ROUTE_TYPE_DIRECT);
+    pkt.set_path(0, &[]);
+    let mut raw = [0u8; 255];
+    let n = pkt.write_to(&mut raw).unwrap();
+    raw[..n].to_vec()
+}
+
+/// The ACK tag the receiver computes for a text frame (see `on_peer_data_recv`).
+fn direct_ack_tag(
+    txt_type: u8, ts: u32, extra: &[u8], text: &str, from_pub: &[u8; 32], to_pub: &[u8; 32],
+) -> [u8; 4] {
+    let mut data = ts.to_le_bytes().to_vec();
+    data.push(txt_type << 2);
+    data.extend_from_slice(extra);
+    data.extend_from_slice(text.as_bytes());
+    let key: &[u8] = if txt_type == TXT_TYPE_SIGNED_PLAIN { to_pub } else { from_pub };
+    let mut tag = [0u8; 4];
+    crypto::sha256(&mut tag, &[data.as_slice(), key]);
+    tag
+}
+
+fn is_ack_for(frames: &[Vec<u8>], tag: &[u8; 4]) -> bool {
+    frames.iter().any(|raw| {
+        Packet::parse(raw).is_some_and(|p| {
+            p.payload_type() == PAYLOAD_TYPE_ACK && p.payload().len() >= 4 && &p.payload()[..4] == tag
+        })
+    })
+}
+
+/// Let everything that can be transmitted by now leave (ACKs wait `TXT_ACK_DELAY`).
+fn drain_tx(m: &mut Mesh<Companion>) -> Vec<Vec<u8>> {
+    let t = m.ctx.now + 120_000;
+    m.tx(t)
+}
+
+/// Fill the offline queue with direct texts, draining the ACK bursts on the way.
+fn fill_direct_queue(from: &mut Mesh<Companion>, b: &mut Mesh<Companion>, txt_type: u8, extra: &[u8], base: u32) {
+    let to = pub_key(b);
+    for i in 0..OFFLINE_QUEUE_SIZE {
+        let raw = direct_text_frame(from, &to, txt_type, base + i as u32, extra, &format!("filler{i}"));
+        let now = b.ctx.now + 10;
+        b.on_rx_frame(now, &raw, 8.0, -70.0);
+        let _ = drain_tx(b);
+    }
 }
 
 /// Advertise both ways (zero hop) so each side has the other as a contact.
@@ -698,6 +758,132 @@ fn offline_queue_drops_channel_messages_first() {
     let msgs = sync_messages(&mut b);
     assert_eq!(msgs.last().unwrap()[0], RESP_CODE_CONTACT_MSG_RECV_V3);
     assert_eq!(&msgs.last().unwrap()[16..], b"important");
+    assert_eq!(only(&msgs, RESP_CODE_CHANNEL_MSG_RECV_V3).len(), OFFLINE_QUEUE_SIZE - 1);
+}
+
+#[test]
+fn dropped_direct_text_is_not_acknowledged_or_counted() {
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    exchange_adverts(&mut air, &mut a, &mut b);
+    let alice = pub_key(&a);
+    let bob = pub_key(&b);
+
+    b.app.connected = false; // app away: the offline queue fills
+    fill_direct_queue(&mut a, &mut b, TXT_TYPE_PLAIN, &[], T0 + 10_000);
+    assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE);
+    let _ = drain_tx(&mut b); // ACKs for the filler messages
+
+    let received = b.app.messages_received;
+    let ts = T0 + 100_000;
+    let text = "dropped-plain";
+    let tag = direct_ack_tag(TXT_TYPE_PLAIN, ts, &[], text, &alice, &bob);
+    let raw = direct_text_frame(&mut a, &bob, TXT_TYPE_PLAIN, ts, &[], text);
+    let now = b.ctx.now + 10;
+    b.on_rx_frame(now, &raw, 8.0, -70.0);
+    let tx = drain_tx(&mut b); // kept: the ACK assertion comes last
+
+    assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE, "a full queue keeps its messages");
+
+    // The real queue, checked before the final ACK assertion: the filler messages are intact.
+    b.app.connected = true;
+    let msgs = sync_messages(&mut b);
+    assert_eq!(msgs.len(), OFFLINE_QUEUE_SIZE);
+    assert!(msgs.iter().any(|m| m.ends_with(b"filler0")), "the oldest message is still here");
+    assert!(
+        msgs.iter().any(|m| m.ends_with(format!("filler{}", OFFLINE_QUEUE_SIZE - 1).as_bytes())),
+        "the newest message is still here"
+    );
+    assert!(!msgs.iter().any(|m| m.ends_with(text.as_bytes())), "the dropped message is not recoverable");
+    assert_eq!(b.app.messages_received, received, "a dropped message is not counted");
+    assert!(!b.app.recent.iter().any(|m| m.text == text), "a dropped message is not in the recent list");
+
+    assert!(!is_ack_for(&tx, &tag), "a message not put in the offline queue must not be ACKed");
+
+    // Once there is room, the next text is queued and ACKed.
+    b.app.connected = false;
+    let ts = T0 + 200_000;
+    let text = "accepted-after-room";
+    let tag = direct_ack_tag(TXT_TYPE_PLAIN, ts, &[], text, &alice, &bob);
+    let raw = direct_text_frame(&mut a, &bob, TXT_TYPE_PLAIN, ts, &[], text);
+    let now = b.ctx.now + 10;
+    b.on_rx_frame(now, &raw, 8.0, -70.0);
+    let tx = drain_tx(&mut b);
+    assert_eq!(b.app.queued_messages(), 1);
+    assert_eq!(b.app.messages_received, received + 1);
+    assert!(is_ack_for(&tx, &tag), "a message put in the offline queue is ACKed");
+    b.app.connected = true;
+    let msgs = sync_messages(&mut b);
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].ends_with(text.as_bytes()));
+}
+
+#[test]
+fn dropped_signed_text_does_not_advance_sync_since_and_is_not_acked() {
+    let mut air = Air::new();
+    air.link(0, 1);
+    let mut a = companion(1, "Alice");
+    let mut b = companion(2, "Bob");
+    exchange_adverts(&mut air, &mut a, &mut b);
+    let alice = pub_key(&a);
+    let bob = pub_key(&b);
+    let extra = [0xAB; 4];
+
+    b.app.connected = false;
+    fill_direct_queue(&mut a, &mut b, TXT_TYPE_SIGNED_PLAIN, &extra, T0 + 10_000);
+    assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE);
+    let _ = drain_tx(&mut b);
+    let sync_since = |m: &Mesh<Companion>| {
+        m.app.contacts().iter().find(|c| c.id.pub_key == alice).unwrap().sync_since
+    };
+    let before_sync = sync_since(&b);
+    let received = b.app.messages_received;
+
+    let ts = T0 + 100_000;
+    let text = "dropped-signed";
+    let tag = direct_ack_tag(TXT_TYPE_SIGNED_PLAIN, ts, &extra, text, &alice, &bob);
+    let raw = direct_text_frame(&mut a, &bob, TXT_TYPE_SIGNED_PLAIN, ts, &extra, text);
+    let now = b.ctx.now + 10;
+    b.on_rx_frame(now, &raw, 8.0, -70.0);
+    let tx = drain_tx(&mut b);
+
+    assert_eq!(b.app.queued_messages(), OFFLINE_QUEUE_SIZE, "a full queue keeps its messages");
+
+    // The real queue, checked before the final ACK assertion: the filler messages are intact.
+    b.app.connected = true;
+    let msgs = sync_messages(&mut b);
+    assert_eq!(msgs.len(), OFFLINE_QUEUE_SIZE);
+    assert!(msgs.iter().any(|m| m.ends_with(b"filler0")), "the oldest signed message is still here");
+    assert!(
+        msgs.iter().any(|m| m.ends_with(format!("filler{}", OFFLINE_QUEUE_SIZE - 1).as_bytes())),
+        "the newest signed message is still here"
+    );
+    assert!(!msgs.iter().any(|m| m.ends_with(text.as_bytes())), "the dropped signed message is not recoverable");
+    assert_eq!(sync_since(&b), before_sync, "a dropped signed message must not advance the sync cursor");
+    assert_eq!(b.app.messages_received, received, "a dropped signed message is not counted");
+    assert!(!b.app.recent.iter().any(|m| m.text == text), "a dropped signed message is not in the recent list");
+
+    assert!(!is_ack_for(&tx, &tag), "a signed message not put in the offline queue must not be ACKed");
+
+    // Once there is room, the next signed text is queued, ACKed and advances the cursor.
+    b.app.connected = false;
+    let ts = T0 + 200_000;
+    let text = "accepted-signed";
+    let tag = direct_ack_tag(TXT_TYPE_SIGNED_PLAIN, ts, &extra, text, &alice, &bob);
+    let raw = direct_text_frame(&mut a, &bob, TXT_TYPE_SIGNED_PLAIN, ts, &extra, text);
+    let now = b.ctx.now + 10;
+    b.on_rx_frame(now, &raw, 8.0, -70.0);
+    let tx = drain_tx(&mut b);
+    assert_eq!(b.app.queued_messages(), 1);
+    assert_eq!(b.app.messages_received, received + 1);
+    assert_eq!(sync_since(&b), ts, "an accepted signed message advances the sync cursor");
+    assert!(is_ack_for(&tx, &tag), "a signed message put in the offline queue is ACKed");
+    b.app.connected = true;
+    let msgs = sync_messages(&mut b);
+    assert_eq!(msgs.len(), 1);
+    assert!(msgs[0].ends_with(text.as_bytes()));
 }
 
 #[test]
